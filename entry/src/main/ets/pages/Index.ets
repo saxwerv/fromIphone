@@ -133,6 +133,9 @@ struct Index {
 
   private featureStatus(feature: FeatureMeta): string {
     if (this.active === feature.id) return '运行中';
+    if (feature.id === FeatureId.CALENDAR) {
+      return this.connected ? '即用' : '等待蓝牙';
+    }
     if (feature.id === FeatureId.CONTINUITY &&
       ContinuityService.shared.isRunning()) return '后台监听中';
     if (!this.connected) return '等待蓝牙';
@@ -141,6 +144,9 @@ struct Index {
 
   private featureTone(feature: FeatureMeta): string {
     if (this.active === feature.id) return 'green';
+    if (feature.id === FeatureId.CALENDAR) {
+      return this.connected ? 'green' : 'amber';
+    }
     if (feature.id === FeatureId.CONTINUITY &&
       ContinuityService.shared.isRunning()) return 'green';
     if (!this.connected) return 'amber';

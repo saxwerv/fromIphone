@@ -7,11 +7,11 @@
         "material": {
           "certpath": "C:\\Users\\zll_0\\.ohos\\config\\default_BLELivev2_k7h4Lp19ZZEv_MAtbAAM9TtdpT3h3VjkVCVCyPWZGsc=.cer",
           "keyAlias": "debugKey",
-          "keyPassword": "0000001B0032E0B5D2D018C88091EB12BF1ACBF103739D3D16773D3F21C76CAA6C32631FD4E1292A36DA22",
+          "keyPassword": "0000001BB8CD1CB063A845C4A7BA91167FF47CA0D80824CD325762676C062CD556C622F0A06F18845252AF",
           "profile": "C:\\Users\\zll_0\\.ohos\\config\\default_BLELivev2_k7h4Lp19ZZEv_MAtbAAM9TtdpT3h3VjkVCVCyPWZGsc=.p7b",
           "signAlg": "SHA256withECDSA",
           "storeFile": "C:\\Users\\zll_0\\.ohos\\config\\default_BLELivev2_k7h4Lp19ZZEv_MAtbAAM9TtdpT3h3VjkVCVCyPWZGsc=.p12",
-          "storePassword": "0000001BA0F5B0FCFD002F3CE270C1D50E7C81DC4CF7AE57140FA53FDC6FCF7A895F18B96998498E7A952F"
+          "storePassword": "0000001B22B94B8047B9081EFF90C09AF808218C7788ED35FF57384CBA68FA1531F1CD81164B506E4015A9"
         }
       }
     ],
