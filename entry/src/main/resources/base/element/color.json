@@ -1,0 +1,244 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "tint_blue",
+      "value": "#0066E6"
+    },
+    {
+      "name": "tint_blue_soft",
+      "value": "#E6F1FF"
+    },
+    {
+      "name": "tint_blue_text",
+      "value": "#0066E6"
+    },
+    {
+      "name": "tint_blue_line",
+      "value": "#B9D8FF"
+    },
+    {
+      "name": "tint_amber",
+      "value": "#FFB020"
+    },
+    {
+      "name": "tint_amber_soft",
+      "value": "#FFF4DC"
+    },
+    {
+      "name": "tint_amber_ink",
+      "value": "#7A4B00"
+    },
+    {
+      "name": "tint_green",
+      "value": "#1FB86A"
+    },
+    {
+      "name": "tint_green_soft",
+      "value": "#E4F6EC"
+    },
+    {
+      "name": "tint_green_ink",
+      "value": "#0E6B3C"
+    },
+    {
+      "name": "tint_red",
+      "value": "#E5484D"
+    },
+    {
+      "name": "tint_red_soft",
+      "value": "#FDECEC"
+    },
+    {
+      "name": "tint_red_ink",
+      "value": "#8C1D22"
+    },
+    {
+      "name": "tint_page",
+      "value": "#F5F8FC"
+    },
+    {
+      "name": "tint_page_top",
+      "value": "#F8FBFF"
+    },
+    {
+      "name": "tint_page_mid",
+      "value": "#EDF2FB"
+    },
+    {
+      "name": "tint_page_bottom",
+      "value": "#F7F8FC"
+    },
+    {
+      "name": "tint_card",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "tint_fill",
+      "value": "#F2F3F5"
+    },
+    {
+      "name": "tint_ink",
+      "value": "#111110"
+    },
+    {
+      "name": "tint_secondary",
+      "value": "#6F6F69"
+    },
+    {
+      "name": "tint_faint",
+      "value": "#73736C"
+    },
+    {
+      "name": "tint_line",
+      "value": "#EEEEF0"
+    },
+    {
+      "name": "tint_neutral_dot",
+      "value": "#D5D5D8"
+    },
+    {
+      "name": "tint_neutral_dot_soft",
+      "value": "#B8C0CC"
+    },
+    {
+      "name": "tint_bubble_shadow",
+      "value": "#0D11191C"
+    },
+    {
+      "name": "tint_blue_shadow",
+      "value": "#380177FD"
+    },
+    {
+      "name": "tint_shadow",
+      "value": "#0A11191C"
+    },
+    {
+      "name": "tint_deck",
+      "value": "#08111F"
+    },
+    {
+      "name": "tint_deck_elevated",
+      "value": "#101D31"
+    },
+    {
+      "name": "tint_deck_line",
+      "value": "#263954"
+    },
+    {
+      "name": "tint_deck_text",
+      "value": "#F5F8FF"
+    },
+    {
+      "name": "tint_deck_muted",
+      "value": "#93A7C4"
+    },
+    {
+      "name": "tint_deck_node_outer",
+      "value": "#1B2A42"
+    },
+    {
+      "name": "tint_deck_node_inner",
+      "value": "#223554"
+    },
+    {
+      "name": "tint_deck_divider",
+      "value": "#3AFFFFFF"
+    },
+    {
+      "name": "tint_deck_scan",
+      "value": "#1AFFFFFF"
+    },
+    {
+      "name": "tint_signal",
+      "value": "#6C96FF"
+    },
+    {
+      "name": "tint_mint",
+      "value": "#39D5B0"
+    },
+    {
+      "name": "tint_mint_soft",
+      "value": "#DFF8F1"
+    },
+    {
+      "name": "tint_panel",
+      "value": "#F7F9FC"
+    },
+    {
+      "name": "tint_glass_strong",
+      "value": "#D9FFFFFF"
+    },
+    {
+      "name": "tint_glass_soft",
+      "value": "#CCFFFFFF"
+    },
+    {
+      "name": "tint_glass_border",
+      "value": "#66FFFFFF"
+    },
+    {
+      "name": "tint_glass_material",
+      "value": "#33FFFFFF"
+    },
+    {
+      "name": "tint_glass_light",
+      "value": "#66FFFFFF"
+    },
+    {
+      "name": "tint_result_success_border",
+      "value": "#D8F0E3"
+    },
+    {
+      "name": "tint_result_error_border",
+      "value": "#F5D5D5"
+    },
+    {
+      "name": "tint_result_pending_border",
+      "value": "#F0DCA8"
+    },
+    {
+      "name": "tint_glass_glow",
+      "value": "#66B7D4FF"
+    },
+    {
+      "name": "tint_media_badge",
+      "value": "#66000000"
+    },
+    {
+      "value": "#F8F7FC",
+      "name": "tint_home_top"
+    },
+    {
+      "value": "#F1F2FC",
+      "name": "tint_home_mid"
+    },
+    {
+      "value": "#E6EBFD",
+      "name": "tint_home_sky"
+    },
+    {
+      "value": "#D3DDFC",
+      "name": "tint_home_blue"
+    },
+    {
+      "value": "#C2D1FA",
+      "name": "tint_home_deep"
+    },
+    {
+      "value": "#CCFFFFFF",
+      "name": "tint_pill"
+    },
+    {
+      "value": "#E6FFFFFF",
+      "name": "tint_pill_border"
+    },
+    {
+      "name": "tint_composer",
+      "value": "#B8D9EBFF"
+    }
+  ]
+}

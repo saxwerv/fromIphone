@@ -1,0 +1,16 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/FileManagerPage",
+    "pages/HuaweiFilesPage",
+    "pages/GalleryPage",
+    "pages/ClipboardPage",
+    "pages/ContinuityPage",
+    "pages/FilesPage",
+    "pages/AgentPage",
+    "pages/DevicePage",
+    "pages/Stage0Page",
+    "pages/BilibiliLoginPage",
+    "pages/SharePage"
+  ]
+}

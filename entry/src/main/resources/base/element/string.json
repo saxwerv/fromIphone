@@ -1,0 +1,40 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "module description"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "description"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "蓝牙保活"
+    },
+    {
+      "name": "perm_bluetooth_reason",
+      "value": "与 iPhone 保持蓝牙连接，用于持续唤醒对方"
+    },
+    {
+      "name": "perm_keepalive_reason",
+      "value": "在后台维持蓝牙保活链路"
+    },
+    {
+      "name": "perm_net_reason",
+      "value": "通过局域网向 iPhone 拉取剪贴板事件"
+    },
+    {
+      "name": "perm_vibrate_reason",
+      "value": "Siri 找华为时振动提醒"
+    },
+    {
+      "name": "perm_download_reason",
+      "value": "把华为手机的「下载」目录共享给 iPhone 文件 App 浏览"
+    },
+    {
+      "name": "perm_documents_reason",
+      "value": "把华为手机的「文档」目录共享给 iPhone 文件 App 浏览"
+    }
+  ]
+}

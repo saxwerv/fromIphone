@@ -1,0 +1,56 @@
+{
+  "app": {
+    "signingConfigs": [
+      {
+        "name": "default",
+        "type": "HarmonyOS",
+        "material": {
+          "certpath": "C:\\Users\\zll_0\\.ohos\\config\\default_BLELivev2_k7h4Lp19ZZEv_MAtbAAM9TtdpT3h3VjkVCVCyPWZGsc=.cer",
+          "keyAlias": "debugKey",
+          "keyPassword": "0000001B0032E0B5D2D018C88091EB12BF1ACBF103739D3D16773D3F21C76CAA6C32631FD4E1292A36DA22",
+          "profile": "C:\\Users\\zll_0\\.ohos\\config\\default_BLELivev2_k7h4Lp19ZZEv_MAtbAAM9TtdpT3h3VjkVCVCyPWZGsc=.p7b",
+          "signAlg": "SHA256withECDSA",
+          "storeFile": "C:\\Users\\zll_0\\.ohos\\config\\default_BLELivev2_k7h4Lp19ZZEv_MAtbAAM9TtdpT3h3VjkVCVCyPWZGsc=.p12",
+          "storePassword": "0000001BA0F5B0FCFD002F3CE270C1D50E7C81DC4CF7AE57140FA53FDC6FCF7A895F18B96998498E7A952F"
+        }
+      }
+    ],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "targetSdkVersion": "6.1.1(24)",
+        "compatibleSdkVersion": "6.1.1(24)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug",
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}
