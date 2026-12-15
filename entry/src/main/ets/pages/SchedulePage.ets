@@ -79,6 +79,7 @@ struct SchedulePage {
 
   // —— AI 语音一句话 ——
   @State apiKey: string = '';
+  @State apiKeyMasked: boolean = false;
   @State aiStatus: string = '';
   @State aiBusy: boolean = false;
   @State listening: boolean = false;
@@ -112,6 +113,7 @@ struct SchedulePage {
     DeepSeekConfigStore.loadApiKey(ctx).then((key: string): void => {
       if (key.length > 0) {
         this.apiKey = key;
+        this.apiKeyMasked = true;
         this.parser.setApiKey(key);
       }
     });
@@ -140,6 +142,7 @@ struct SchedulePage {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     await DeepSeekConfigStore.saveApiKey(ctx, this.apiKey);
     this.parser.setApiKey(this.apiKey);
+    this.apiKeyMasked = true;
     this.aiStatus = '✓ API Key 已保存到本机';
   }
 
@@ -652,12 +655,22 @@ struct SchedulePage {
             .width('100%')
 
             Row() {
-              TextInput({ placeholder: 'DeepSeek API Key（sk-...）', text: $$this.apiKey })
+              TextInput({
+                placeholder: this.apiKeyMasked
+                  ? 'API Key 已保存（密文），修改请重新输入'
+                  : 'DeepSeek API Key（sk-...）',
+                text: $$this.apiKey
+              })
+                .type(InputType.Password)
                 .layoutWeight(1)
                 .height(40)
                 .fontSize(13)
                 .backgroundColor('#EEF3F8')
                 .borderRadius(10)
+                .onChange((value: string) => {
+                  // 用户重新输入就退出“已保存”掩码提示
+                  if (this.apiKeyMasked) this.apiKeyMasked = false;
+                })
               Button('保存')
                 .width(64)
                 .height(40)
