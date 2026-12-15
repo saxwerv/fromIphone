@@ -356,10 +356,10 @@ struct SchedulePage {
     return [toISOStringLocal(from), toISOStringLocal(to)];
   }
 
-  private async fetchEvents(): Promise<void> {
-    if (this.lanBusy) return;
+  private async fetchEvents(force: boolean = false): Promise<void> {
+    if (this.lanBusy && !force) return;
     this.lanBusy = true;
-    this.lanStatus = '拉取中…';
+    if (!force) this.lanStatus = '拉取中…';
     try {
       const ip = await this.resolveIp();
       if (ip.length === 0) {
@@ -374,7 +374,7 @@ struct SchedulePage {
         return;
       }
       this.events = result.events;
-      this.lanStatus = `已拉取 ${result.events.length} 条日程`;
+      if (!force) this.lanStatus = `已拉取 ${result.events.length} 条日程`;
     } finally {
       this.lanBusy = false;
     }
@@ -428,11 +428,27 @@ struct SchedulePage {
         return;
       }
       const result = await CalendarSyncService.shared.update(ip, payload);
-      this.lanStatus = result.ok ? '修改成功' : '修改失败：' + result.message;
-      if (result.ok) await this.fetchEvents();
+      if (result.ok) {
+        this.lanStatus = '';
+        this.closeEdit();
+        await this.fetchEvents(true);
+      } else {
+        this.lanStatus = '修改失败：' + result.message;
+      }
     } finally {
       this.lanBusy = false;
     }
+  }
+
+  /** 收起编辑框：清空选中与编辑字段。 */
+  private closeEdit(): void {
+    this.selectedUid = '';
+    this.editTitle = '';
+    this.editStart = '';
+    this.editEnd = '';
+    this.editNotes = '';
+    this.editLocation = '';
+    this.editReminder = '';
   }
 
   private async removeEvent(): Promise<void> {
@@ -450,11 +466,13 @@ struct SchedulePage {
         return;
       }
       const result = await CalendarSyncService.shared.remove(ip, this.selectedUid);
-      this.lanStatus = result.ok ? '删除成功' : '删除失败：' + result.message;
       if (result.ok) {
-        this.selectedUid = '';
-        this.editTitle = '';
-        await this.fetchEvents();
+        // 删除成功后不保留“删除成功”提示，同时收起编辑框并刷新列表
+        this.lanStatus = '';
+        this.closeEdit();
+        await this.fetchEvents(true);
+      } else {
+        this.lanStatus = '删除失败：' + result.message;
       }
     } finally {
       this.lanBusy = false;
