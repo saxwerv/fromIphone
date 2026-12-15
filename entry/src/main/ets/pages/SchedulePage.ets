@@ -26,7 +26,9 @@ import {
   FEATURE_AMBER,
   FEATURE_BG,
   FEATURE_BLUE,
+  FEATURE_BLUE_SOFT,
   FEATURE_CARD,
+  FEATURE_FILL,
   FEATURE_GREEN,
   FEATURE_INK,
   FEATURE_LINE,
@@ -374,6 +376,22 @@ struct SchedulePage {
         return;
       }
       this.events = result.events;
+      // 拉取到最新数据后，若当前有选中条目，用最新字段全量覆盖编辑框；
+      // 找不到（已被删/uid 变化）则收起编辑框。
+      if (this.selectedUid.length > 0) {
+        let latest: NearFieldEvent | null = null;
+        for (const ev of result.events) {
+          if (ev.uid === this.selectedUid) {
+            latest = ev;
+            break;
+          }
+        }
+        if (latest !== null) {
+          this.selectEvent(latest);
+        } else {
+          this.closeEdit();
+        }
+      }
       if (!force) this.lanStatus = `已拉取 ${result.events.length} 条日程`;
     } finally {
       this.lanBusy = false;
@@ -508,6 +526,28 @@ struct SchedulePage {
     } finally {
       this.lanBusy = false;
     }
+  }
+
+  /** 预览表单：带小标签的输入框（label 在上、输入框在下）。 */
+  @Builder
+  previewField(label: string, placeholder: string, value: string, onChange: (v: string) => void) {
+    Column({ space: 4 }) {
+      Text(label)
+        .fontSize(11)
+        .fontColor(FEATURE_SECONDARY)
+        .width('100%')
+      TextInput({ placeholder: placeholder, text: value })
+        .width('100%')
+        .height(38)
+        .fontSize(13)
+        .fontColor(FEATURE_INK)
+        .backgroundColor(FEATURE_FILL)
+        .borderRadius(10)
+        .padding({ left: 10, right: 10 })
+        .onChange((v: string) => { onChange(v); })
+    }
+    .layoutWeight(1)
+    .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -684,76 +724,95 @@ struct SchedulePage {
           .borderRadius(16)
           .border({ width: 1, color: FEATURE_LINE })
 
-          Column({ space: 10 }) {
+          Column({ space: 12 }) {
+            // 标题栏
             Row() {
-              Text('解析预览（可修改）')
-                .fontSize(16)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(FEATURE_INK)
-                .layoutWeight(1)
+              Row({ space: 6 }) {
+                Text('解析预览')
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(FEATURE_INK)
+                Text('可修改')
+                  .fontSize(10)
+                  .fontColor(FEATURE_BLUE)
+                  .backgroundColor(FEATURE_BLUE_SOFT)
+                  .borderRadius(8)
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              }
+              .layoutWeight(1)
               StatusChip({
                 text: this.targetIndex === 1 ? '提醒事项' : '日历',
                 tone: this.targetIndex === 1 ? 'amber' : 'blue'
               })
             }
             .width('100%')
-            TextInput({ placeholder: '标题（如：会议）', text: $$this.previewTitle })
-              .width('100%')
-              .height(40)
-              .fontSize(13)
-              .backgroundColor('#EEF3F8')
-              .borderRadius(10)
-            Row({ space: 8 }) {
-              TextInput({ placeholder: '日期 YYYY-MM-DD', text: $$this.previewDate })
-                .layoutWeight(1)
-                .height(40)
-                .fontSize(13)
-                .backgroundColor('#EEF3F8')
-                .borderRadius(10)
-              TextInput({ placeholder: '开始 HH:mm', text: $$this.previewTime })
-                .width(110)
-                .height(40)
-                .fontSize(13)
-                .backgroundColor('#EEF3F8')
-                .borderRadius(10)
+
+            // 摘要卡片：一眼看清最终要写入的内容
+            Column({ space: 4 }) {
+              Text(this.previewTitle.trim().length > 0 ? this.previewTitle : '未命名日程')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(FEATURE_INK)
+                .width('100%')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(`${this.previewDate}  ${this.previewTime}  ·  时长 ${this.previewDurationMinutes || '60'} 分钟  ·  提前 ${this.previewAlarmMinutes || '0'} 分钟提醒`)
+                .fontSize(11.5)
+                .fontColor(FEATURE_SECONDARY)
+                .width('100%')
             }
             .width('100%')
-            Row({ space: 8 }) {
-              TextInput({ placeholder: '时长(分钟)', text: $$this.previewDurationMinutes })
-                .layoutWeight(1)
-                .height(40)
+            .padding(12)
+            .backgroundColor(FEATURE_BLUE_SOFT)
+            .borderRadius(12)
+
+            // 标题
+            Column({ space: 4 }) {
+              Text('标题')
+                .fontSize(11)
+                .fontColor(FEATURE_SECONDARY)
+                .width('100%')
+              TextInput({ placeholder: '如：会议', text: $$this.previewTitle })
+                .width('100%')
+                .height(38)
                 .fontSize(13)
-                .backgroundColor('#EEF3F8')
+                .fontColor(FEATURE_INK)
+                .backgroundColor(FEATURE_FILL)
                 .borderRadius(10)
-              TextInput({ placeholder: '提前提醒(分钟)', text: $$this.previewAlarmMinutes })
-                .layoutWeight(1)
-                .height(40)
-                .fontSize(13)
-                .backgroundColor('#EEF3F8')
-                .borderRadius(10)
+                .padding({ left: 10, right: 10 })
             }
             .width('100%')
-            TextInput({ placeholder: '备注（可选）', text: $$this.previewNotes })
-              .width('100%')
-              .height(40)
-              .fontSize(13)
-              .backgroundColor('#EEF3F8')
-              .borderRadius(10)
-            TextInput({ placeholder: '地点（可选）', text: $$this.previewLocation })
-              .width('100%')
-              .height(40)
-              .fontSize(13)
-              .backgroundColor('#EEF3F8')
-              .borderRadius(10)
-            TextInput({ placeholder: '重复（可选：每天/每周/每两周/每月/每年）', text: $$this.previewRecurrence })
-              .width('100%')
-              .height(40)
-              .fontSize(13)
-              .backgroundColor('#EEF3F8')
-              .borderRadius(10)
+
+            // 日期 + 开始时间
             Row({ space: 8 }) {
-              this.targetButton('日历', 0)
-              this.targetButton('提醒事项', 1)
+              this.previewField('日期', 'YYYY-MM-DD', this.previewDate, (v: string) => { this.previewDate = v; })
+              this.previewField('开始时间', 'HH:mm', this.previewTime, (v: string) => { this.previewTime = v; })
+            }
+            .width('100%')
+
+            // 时长 + 提醒
+            Row({ space: 8 }) {
+              this.previewField('时长（分钟）', '60', this.previewDurationMinutes, (v: string) => { this.previewDurationMinutes = v; })
+              this.previewField('提前提醒（分钟）', '10', this.previewAlarmMinutes, (v: string) => { this.previewAlarmMinutes = v; })
+            }
+            .width('100%')
+
+            // 地点 + 备注（可选）
+            this.previewField('地点（可选）', '如：星巴克', this.previewLocation, (v: string) => { this.previewLocation = v; })
+            this.previewField('备注（可选）', '补充说明', this.previewNotes, (v: string) => { this.previewNotes = v; })
+            this.previewField('重复（可选）', '每天/每周/每两周/每月/每年', this.previewRecurrence, (v: string) => { this.previewRecurrence = v; })
+
+            // 目标选择
+            Column({ space: 4 }) {
+              Text('写入目标')
+                .fontSize(11)
+                .fontColor(FEATURE_SECONDARY)
+                .width('100%')
+              Row({ space: 8 }) {
+                this.targetButton('日历', 0)
+                this.targetButton('提醒事项', 1)
+              }
+              .width('100%')
             }
             .width('100%')
           }
