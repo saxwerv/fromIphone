@@ -3,8 +3,7 @@ import { common } from '@kit.AbilityKit';
 import { BleLinkService } from '../BleLinkService';
 import {
   CalendarCommandParser,
-  CalendarParseResult,
-  calendarTargetLabel
+  CalendarParseResult
 } from '../CalendarCommandParser';
 import { CalendarCommandService } from '../CalendarCommandService';
 import { CalendarResult } from '../CalendarResultFeed';
@@ -43,15 +42,16 @@ import {
 @Component
 struct SchedulePage {
   @State connected: boolean = false;
-  @State command: string = CalendarCommandParser.defaultCommand();
   @State targetIndex: number = 0;
-  @State targetManuallySelected: boolean = false;
+  // —— 可编辑的解析预览（唯一的数据源，语音解析/示例都会全量覆盖它）——
   @State previewTitle: string = '会议';
-  @State previewStart: string = '';
-  @State previewDuration: string = '60 分钟';
-  @State previewAlarm: string = '提前 10 分钟';
-  @State previewTarget: string = '日历';
-  @State previewDisplay: string = '';
+  @State previewDate: string = '';
+  @State previewTime: string = '09:00';
+  @State previewDurationMinutes: string = '60';
+  @State previewAlarmMinutes: string = '10';
+  @State previewNotes: string = '';
+  @State previewLocation: string = '';
+  @State previewRecurrence: string = '';
   @State status: string = '未发送';
   @State sending: boolean = false;
   @State lastRequestId: number = 0;
@@ -88,7 +88,8 @@ struct SchedulePage {
   private timer: number = -1;
 
   aboutToAppear(): void {
-    this.applyPreview(this.targetIndex);
+    // 初始化预览为“现在 + 1 小时”的默认值
+    this.previewDate = this.todayText();
     this.refresh();
     this.timer = setInterval(() => this.refresh(), 500);
     // 语音识别回调：文字回填输入框，状态/诊断显示在 AI 区
@@ -154,7 +155,9 @@ struct SchedulePage {
     await this.asr.start();
   }
 
-  /** AI 解析一句话 → 草稿 → 直接写入 iPhone 日历（字段完整，人工可先核对 voiceText）。 */
+  /**
+   * AI 解析一句话 → 草稿 → 全量覆盖「解析预览」。用户可在预览里修改后再点发送。
+   */
   private async onParseAndSend(): Promise<void> {
     if (!this.apiKey.trim()) {
       this.aiStatus = '请先填入并保存 DeepSeek API Key';
@@ -168,14 +171,14 @@ struct SchedulePage {
     this.aiStatus = 'AI 解析中…';
     this.parser.setApiKey(this.apiKey);
     const res: ParseResult = await this.parser.parse(this.voiceText, this.todayText());
+    this.aiBusy = false;
     if (!res.ok || res.draft === null) {
-      this.aiBusy = false;
       this.aiStatus = '✗ ' + res.message;
       return;
     }
     const draft: ScheduleDraft = res.draft as ScheduleDraft;
-    this.aiStatus = '✓ 已解析：' + draft.title + '（' + draft.timeRaw + '），正在写入…';
-    await this.sendDraft(draft);
+    this.fillPreviewFromDraft(draft);
+    this.aiStatus = '✓ 已解析并填入上方「解析预览」，可修改后点「发送日程」';
   }
 
   private refresh(): void {
@@ -191,40 +194,63 @@ struct SchedulePage {
     this.resultFailed = result !== null && result.status === 'failed';
   }
 
-  private onCommandChange(value: string): void {
-    this.command = value;
-    if (!this.targetManuallySelected) {
-      const inferred: CalendarParseResult =
-        CalendarCommandParser.parse(value, -1);
-      this.targetIndex = inferred.target;
-    }
-    this.applyPreview(this.targetIndex);
-  }
-
   private selectTarget(index: number): void {
     this.targetIndex = index;
-    this.targetManuallySelected = true;
-    this.applyPreview(index);
   }
 
-  private useExample(value: string, target: number): void {
-    this.command = value;
-    this.targetIndex = target;
-    this.targetManuallySelected = true;
-    this.applyPreview(target);
+  /** 把 Date 转成 YYYY-MM-DD（本地时区）。 */
+  private formatDate(d: Date): string {
+    const pad = (n: number): string => (n < 10 ? '0' : '') + n;
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   }
 
-  private applyPreview(target: number): void {
-    const preview: CalendarParseResult =
-      CalendarCommandParser.parse(this.command, target);
+  /** 把 Date 转成 HH:mm（本地时区）。 */
+  private formatTime(d: Date): string {
+    const pad = (n: number): string => (n < 10 ? '0' : '') + n;
+    return pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  /**
+   * 示例按钮：用一句话命令解析后，全量覆盖预览。target 传 -1 时用解析推断的目标。
+   */
+  private fillPreviewFromCommand(value: string, target: number): void {
+    const preview: CalendarParseResult = CalendarCommandParser.parse(value, target);
+    const start: Date = new Date(preview.startEpochSeconds * 1000);
+    this.targetIndex = target >= 0 ? target : preview.target;
     this.previewTitle = preview.title;
-    this.previewStart = preview.startLabel;
-    this.previewDuration = `${preview.durationMinutes} 分钟`;
-    this.previewAlarm = preview.alarmMinutesBefore > 0
-      ? `提前 ${preview.alarmMinutesBefore} 分钟`
-      : '不提前';
-    this.previewTarget = calendarTargetLabel(preview.target);
-    this.previewDisplay = preview.displayText;
+    this.previewDate = this.formatDate(start);
+    this.previewTime = this.formatTime(start);
+    this.previewDurationMinutes = String(preview.durationMinutes);
+    this.previewAlarmMinutes = String(preview.alarmMinutesBefore > 0 ? preview.alarmMinutesBefore : 0);
+    this.previewNotes = '';
+    this.previewLocation = '';
+    this.previewRecurrence = '';
+    this.message = '';
+  }
+
+  /**
+   * 语音解析出来的 ScheduleDraft：全量覆盖预览（每次都用最新结果，不合并旧值）。
+   */
+  private fillPreviewFromDraft(draft: ScheduleDraft): void {
+    let minutes: number = 60;
+    try {
+      const s: Date = new Date(draft.date + 'T' + draft.startTime + ':00');
+      let e: Date = new Date(draft.date + 'T' + draft.endTime + ':00');
+      if (Number.isFinite(e.getTime()) && e.getTime() > s.getTime()) {
+        minutes = Math.round((e.getTime() - s.getTime()) / 60000);
+      }
+    } catch {
+      minutes = 60;
+    }
+    this.previewTitle = draft.title;
+    this.previewDate = draft.date;
+    this.previewTime = draft.startTime;
+    this.previewDurationMinutes = String(minutes);
+    this.previewAlarmMinutes = String(draft.reminderMinutes > 0 ? draft.reminderMinutes : 0);
+    this.previewNotes = draft.notes;
+    this.previewLocation = draft.location;
+    this.previewRecurrence = draft.recurrence;
+    this.message = '';
   }
 
   /**
@@ -235,27 +261,33 @@ struct SchedulePage {
   private async send(): Promise<void> {
     if (this.sending) return;
     this.message = '';
+    // 直接从可编辑预览构造：日期 + 开始时间 + 时长 + 提醒 + 备注/地点/重复。
+    const start: Date = new Date(this.previewDate + 'T' + this.previewTime + ':00');
+    if (!Number.isFinite(start.getTime())) {
+      this.message = '✗ 日期或时间格式不对，请按 YYYY-MM-DD / HH:mm 填写';
+      return;
+    }
+    const title: string = this.previewTitle.trim().length > 0 ? this.previewTitle.trim() : '（未命名日程）';
+    let durationMinutes: number = parseInt(this.previewDurationMinutes, 10);
+    if (!Number.isFinite(durationMinutes) || durationMinutes < 1) durationMinutes = 60;
+    let alarmMinutes: number = parseInt(this.previewAlarmMinutes, 10);
+    if (!Number.isFinite(alarmMinutes) || alarmMinutes < 0) alarmMinutes = 0;
+    const end: Date = new Date(start.getTime() + durationMinutes * 60000);
     const ip: string = await this.resolveIp();
     if (ip.length === 0) {
       this.message = '获取 iPhone IP 失败：请连接蓝牙，或在下方手动填写 IP 后重试。';
       return;
     }
-    const parse: CalendarParseResult =
-      CalendarCommandParser.parse(this.command, this.targetIndex);
-    const start: Date = new Date(parse.startEpochSeconds * 1000);
-    const end: Date = new Date(
-      (parse.startEpochSeconds + parse.durationMinutes * 60) * 1000
-    );
     const payload: CalendarEventPayload = {
-      title: parse.title,
+      title: title,
       start: toISOStringLocal(start),
       end: toISOStringLocal(end),
-      notes: '',
-      location: '',
+      notes: this.previewNotes,
+      location: this.previewLocation,
       calendarName: '',
       uid: 'hcal-' + Date.now().toString(),
-      reminderMinutes: parse.alarmMinutesBefore > 0 ? parse.alarmMinutesBefore : 0,
-      recurrence: ''
+      reminderMinutes: alarmMinutes,
+      recurrence: this.recurrenceEnum(this.previewRecurrence)
     };
     this.lanBusy = true;
     this.message = '正在写入 iPhone 日历…';
@@ -268,48 +300,6 @@ struct SchedulePage {
       this.message = '✗ 写入异常：' + (e as Error).message;
     } finally {
       this.lanBusy = false;
-    }
-  }
-
-  /**
-   * 发送一条 AI 解析出来的日程草稿（走 HTTP，字段更完整：地点/备注/提醒/重复）。
-   */
-  private async sendDraft(draft: ScheduleDraft): Promise<void> {
-    if (this.aiBusy) return;
-    const ip: string = await this.resolveIp();
-    if (ip.length === 0) {
-      this.aiStatus = '✗ 获取 iPhone IP 失败，请在下方填写 IP';
-      return;
-    }
-    const start: Date = new Date(
-      draft.date + 'T' + draft.startTime + ':00'
-    );
-    let end: Date = new Date(draft.date + 'T' + draft.endTime + ':00');
-    if (!Number.isFinite(end.getTime()) || end.getTime() <= start.getTime()) {
-      end = new Date(start.getTime() + 60 * 60 * 1000);
-    }
-    const payload: CalendarEventPayload = {
-      title: draft.title,
-      start: toISOStringLocal(start),
-      end: toISOStringLocal(end),
-      notes: draft.notes,
-      location: draft.location,
-      calendarName: draft.calendarName,
-      uid: 'hcal-' + Date.now().toString(),
-      reminderMinutes: draft.reminderMinutes > 0 ? draft.reminderMinutes : 0,
-      recurrence: this.recurrenceEnum(draft.recurrence)
-    };
-    this.aiBusy = true;
-    this.aiStatus = '正在写入 iPhone 日历…';
-    try {
-      const res = await CalendarSyncService.shared.create(ip, payload);
-      this.aiStatus = res.ok
-        ? '✓ 已写入 iPhone 日历：' + draft.title
-        : '✗ 写入失败（HTTP ' + res.code + '）：' + res.message;
-    } catch (e) {
-      this.aiStatus = '✗ 写入异常：' + (e as Error).message;
-    } finally {
-      this.aiBusy = false;
     }
   }
 
@@ -535,8 +525,8 @@ struct SchedulePage {
             connected: this.connected,
             steps: [
               '先在首页或设备页连接 iPhone 星河桥蓝牙。',
-              '输入一句话，例如“帮我设置明天上午9点的会议日程”。',
-              '确认解析预览后发送；iPhone 会请求日历权限。'
+              '用语音说一句，或点下方快捷示例生成日程。',
+              '在「解析预览」里核对/修改标题、时间、时长、提醒后点发送；iPhone 会请求日历权限。'
             ],
             note: '新建/拉取/修改/删除/同步均走局域网 18084：需 iPhone 星河桥开启「日程同步」且在同一 WiFi。提醒事项暂不支持，统一按日历事件写入。',
             onConnect: () => {
@@ -544,9 +534,10 @@ struct SchedulePage {
             }
           })
 
+          // —— AI 语音一句话（语音识别 + DeepSeek 解析，结果全量覆盖「解析预览」）——
           Column({ space: 10 }) {
             Row() {
-              Text('一句话命令')
+              Text('语音一句话建日程')
                 .fontSize(16)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(FEATURE_INK)
@@ -555,20 +546,19 @@ struct SchedulePage {
                 text: this.connected ? 'BLE 已连接' : '未连接',
                 tone: this.connected ? 'green' : 'amber'
               })
+              StatusChip({
+                text: this.listening ? '聆听中' : '待命',
+                tone: this.listening ? 'red' : 'gray'
+              })
             }
             .width('100%')
-            TextArea({
-              text: this.command,
-              placeholder: '例如：明天下午3点半提醒我交材料'
-            })
-              .height(88)
-              .fontSize(14)
-              .backgroundColor('#EEF3F8')
-              .borderRadius(12)
-              .padding(12)
-              .onChange((value: string) => {
-                this.onCommandChange(value);
-              })
+            Text('说一句“明天下午三点和张三在星巴克开会，提前半小时提醒”，AI 解析后写入下方「解析预览」，可修改后再发送。')
+              .fontSize(11.5)
+              .fontColor(FEATURE_SECONDARY)
+              .lineHeight(17)
+              .width('100%')
+
+            // 快捷示例（从原「一句话命令」迁过来）：点了直接解析并覆盖预览
             Row({ space: 8 }) {
               Button('明天9点会议')
                 .layoutWeight(1)
@@ -578,7 +568,7 @@ struct SchedulePage {
                 .backgroundColor('#E9F2FF')
                 .borderRadius(17)
                 .onClick(() => {
-                  this.useExample('帮我设置明天上午9点的会议日程', 0);
+                  this.fillPreviewFromCommand('帮我设置明天上午9点的会议日程', 0);
                 })
               Button('下午3点半提醒')
                 .layoutWeight(1)
@@ -588,7 +578,7 @@ struct SchedulePage {
                 .backgroundColor('#E9F2FF')
                 .borderRadius(17)
                 .onClick(() => {
-                  this.useExample('明天下午3点半提醒我交材料', 1);
+                  this.fillPreviewFromCommand('明天下午3点半提醒我交材料', 1);
                 })
               Button('明天九点半')
                 .layoutWeight(1)
@@ -598,41 +588,10 @@ struct SchedulePage {
                 .backgroundColor('#E9F2FF')
                 .borderRadius(17)
                 .onClick(() => {
-                  this.useExample('明天上午九点半的会议日程', 0);
+                  this.fillPreviewFromCommand('明天上午九点半的会议日程', 0);
                 })
             }
             .width('100%')
-            Row({ space: 8 }) {
-              this.targetButton('日历', 0)
-              this.targetButton('提醒事项', 1)
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .padding(16)
-          .backgroundColor(FEATURE_CARD)
-          .borderRadius(16)
-          .border({ width: 1, color: FEATURE_LINE })
-
-          // —— AI 语音一句话（语音识别 + DeepSeek 解析 + 直接写入）——
-          Column({ space: 10 }) {
-            Row() {
-              Text('语音一句话建日程')
-                .fontSize(16)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(FEATURE_INK)
-                .layoutWeight(1)
-              StatusChip({
-                text: this.listening ? '聆听中' : '待命',
-                tone: this.listening ? 'red' : 'gray'
-              })
-            }
-            .width('100%')
-            Text('说一句“明天下午三点和张三在星巴克开会，提前半小时提醒”，AI 解析后直接写入 iPhone 日历。')
-              .fontSize(11.5)
-              .fontColor(FEATURE_SECONDARY)
-              .lineHeight(17)
-              .width('100%')
 
             Row() {
               TextInput({ placeholder: 'DeepSeek API Key（sk-...）', text: $$this.apiKey })
@@ -709,29 +668,76 @@ struct SchedulePage {
 
           Column({ space: 10 }) {
             Row() {
-              Text('解析预览')
+              Text('解析预览（可修改）')
                 .fontSize(16)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(FEATURE_INK)
                 .layoutWeight(1)
               StatusChip({
-                text: this.previewTarget,
+                text: this.targetIndex === 1 ? '提醒事项' : '日历',
                 tone: this.targetIndex === 1 ? 'amber' : 'blue'
               })
             }
             .width('100%')
-            InfoRow({ label: '标题', value: this.previewTitle })
-            InfoRow({ label: '开始', value: this.previewStart })
-            InfoRow({ label: '时长', value: this.previewDuration })
-            InfoRow({ label: '提前提醒', value: this.previewAlarm })
-            Text(this.previewDisplay)
-              .fontSize(12)
-              .fontColor(FEATURE_SECONDARY)
-              .lineHeight(18)
+            TextInput({ placeholder: '标题（如：会议）', text: $$this.previewTitle })
               .width('100%')
-              .padding(10)
-              .backgroundColor('#F5F8FC')
+              .height(40)
+              .fontSize(13)
+              .backgroundColor('#EEF3F8')
               .borderRadius(10)
+            Row({ space: 8 }) {
+              TextInput({ placeholder: '日期 YYYY-MM-DD', text: $$this.previewDate })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor('#EEF3F8')
+                .borderRadius(10)
+              TextInput({ placeholder: '开始 HH:mm', text: $$this.previewTime })
+                .width(110)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor('#EEF3F8')
+                .borderRadius(10)
+            }
+            .width('100%')
+            Row({ space: 8 }) {
+              TextInput({ placeholder: '时长(分钟)', text: $$this.previewDurationMinutes })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor('#EEF3F8')
+                .borderRadius(10)
+              TextInput({ placeholder: '提前提醒(分钟)', text: $$this.previewAlarmMinutes })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor('#EEF3F8')
+                .borderRadius(10)
+            }
+            .width('100%')
+            TextInput({ placeholder: '备注（可选）', text: $$this.previewNotes })
+              .width('100%')
+              .height(40)
+              .fontSize(13)
+              .backgroundColor('#EEF3F8')
+              .borderRadius(10)
+            TextInput({ placeholder: '地点（可选）', text: $$this.previewLocation })
+              .width('100%')
+              .height(40)
+              .fontSize(13)
+              .backgroundColor('#EEF3F8')
+              .borderRadius(10)
+            TextInput({ placeholder: '重复（可选：每天/每周/每两周/每月/每年）', text: $$this.previewRecurrence })
+              .width('100%')
+              .height(40)
+              .fontSize(13)
+              .backgroundColor('#EEF3F8')
+              .borderRadius(10)
+            Row({ space: 8 }) {
+              this.targetButton('日历', 0)
+              this.targetButton('提醒事项', 1)
+            }
+            .width('100%')
           }
           .width('100%')
           .padding(16)
