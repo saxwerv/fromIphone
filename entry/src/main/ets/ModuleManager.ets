@@ -20,6 +20,7 @@ export enum FeatureId {
   FILES = 'files',
   GALLERY = 'gallery',
   AGENT = 'agent',
+  CALENDAR = 'calendar',
   STAGE0 = 'stage0'
 }
 
@@ -78,6 +79,15 @@ export const FEATURES: FeatureMeta[] = [
     tint: '#2A8F9A',
     soft: '#EAF6FA',
     route: 'pages/AgentPage'
+  },
+  {
+    id: FeatureId.CALENDAR,
+    title: '日程',
+    subtitle: '在 iPhone 日历/提醒事项建日程',
+    glyph: '历',
+    tint: '#C2410C',
+    soft: '#FFF1E8',
+    route: 'pages/SchedulePage'
   }
 ];
 
@@ -134,6 +144,12 @@ export class ModuleManager {
   }
 
   async activate(id: FeatureId, context: common.UIAbilityContext): Promise<boolean> {
+    if (id === FeatureId.CALENDAR) {
+      // 日程页无长驻模块，只在发送时短暂使用 BLE；不抢占当前功能。
+      this.lastError = '';
+      hilog.info(DOMAIN, TAG, 'calendar is stateless, activate passthrough');
+      return true;
+    }
     if (this.busy) return false;
     if (this.active === id) {
       if (id === FeatureId.CLIPBOARD &&

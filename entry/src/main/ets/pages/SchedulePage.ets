@@ -1,0 +1,993 @@
+import { router } from '@kit.ArkUI';
+import { common } from '@kit.AbilityKit';
+import { BleLinkService } from '../BleLinkService';
+import {
+  CalendarCommandParser,
+  CalendarParseResult,
+  calendarTargetLabel
+} from '../CalendarCommandParser';
+import { CalendarCommandService } from '../CalendarCommandService';
+import { CalendarResult } from '../CalendarResultFeed';
+import {
+  CalendarSyncService,
+  toISOStringLocal
+} from '../services/CalendarSyncService';
+import {
+  NearFieldEvent,
+  CalendarEventPayload
+} from '../services/CalendarBridgeClient';
+import { AsrManager } from '../services/AsrManager';
+import {
+  VoiceScheduleParser,
+  DeepSeekConfigStore,
+  ScheduleDraft,
+  ParseResult
+} from '../services/VoiceScheduleParser';
+import {
+  FEATURE_AMBER,
+  FEATURE_BG,
+  FEATURE_BLUE,
+  FEATURE_CARD,
+  FEATURE_GREEN,
+  FEATURE_INK,
+  FEATURE_LINE,
+  FEATURE_RED,
+  FEATURE_SECONDARY,
+  FeatureIntro,
+  InfoRow,
+  PageHeader,
+  StatusChip
+} from '../components/FeatureChrome';
+
+@Entry
+@Component
+struct SchedulePage {
+  @State connected: boolean = false;
+  @State command: string = CalendarCommandParser.defaultCommand();
+  @State targetIndex: number = 0;
+  @State targetManuallySelected: boolean = false;
+  @State previewTitle: string = '会议';
+  @State previewStart: string = '';
+  @State previewDuration: string = '60 分钟';
+  @State previewAlarm: string = '提前 10 分钟';
+  @State previewTarget: string = '日历';
+  @State previewDisplay: string = '';
+  @State status: string = '未发送';
+  @State sending: boolean = false;
+  @State lastRequestId: number = 0;
+  @State lastAck: boolean = false;
+  @State resultDetail: string = '';
+  @State resultFailed: boolean = false;
+  @State canResend: boolean = false;
+  @State message: string = '';
+
+  // —— 读/改/删 + 同步到华为日历 ——
+  @State ip: string = '';
+  @State lanStatus: string = '未测试';
+  @State lanBusy: boolean = false;
+  @State events: NearFieldEvent[] = [];
+  @State selectedUid: string = '';
+  @State editTitle: string = '';
+  @State editStart: string = '';
+  @State editEnd: string = '';
+  @State editNotes: string = '';
+  @State editLocation: string = '';
+  @State editReminder: string = '';
+  @State syncStatus: string = '';
+
+  // —— AI 语音一句话 ——
+  @State apiKey: string = '';
+  @State aiStatus: string = '';
+  @State aiBusy: boolean = false;
+  @State listening: boolean = false;
+  @State asrDebug: string = '';
+  @State voiceText: string = '';
+  private asr: AsrManager = new AsrManager();
+  private parser: VoiceScheduleParser = new VoiceScheduleParser('');
+
+  private timer: number = -1;
+
+  aboutToAppear(): void {
+    this.applyPreview(this.targetIndex);
+    this.refresh();
+    this.timer = setInterval(() => this.refresh(), 500);
+    // 语音识别回调：文字回填输入框，状态/诊断显示在 AI 区
+    this.asr.onText = (text: string, isLast: boolean): void => {
+      this.voiceText = text;
+      if (isLast) {
+        this.aiStatus = '识别完成，可点「AI 解析并写入」';
+      }
+    };
+    this.asr.onStatus = (text: string): void => {
+      this.aiStatus = text;
+      this.listening = this.asr.isListening();
+    };
+    this.asr.onDebug = (text: string): void => {
+      this.asrDebug = text;
+    };
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    DeepSeekConfigStore.loadApiKey(ctx).then((key: string): void => {
+      if (key.length > 0) {
+        this.apiKey = key;
+        this.parser.setApiKey(key);
+      }
+    });
+  }
+
+  aboutToDisappear(): void {
+    if (this.timer !== -1) {
+      clearInterval(this.timer);
+      this.timer = -1;
+    }
+    this.asr.release();
+  }
+
+  private todayText(): string {
+    const d: Date = new Date();
+    const pad = (n: number): string => (n < 10 ? '0' : '') + n;
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+
+  /** 保存 DeepSeek API Key 到本机。 */
+  private async onSaveKey(): Promise<void> {
+    if (!this.apiKey.trim()) {
+      this.aiStatus = '请先填入 API Key';
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    await DeepSeekConfigStore.saveApiKey(ctx, this.apiKey);
+    this.parser.setApiKey(this.apiKey);
+    this.aiStatus = '✓ API Key 已保存到本机';
+  }
+
+  /** 开始 / 停止语音识别。 */
+  private async onToggleListen(): Promise<void> {
+    if (this.asr.isListening()) {
+      this.asr.stop();
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const granted: boolean = await this.asr.requestPermission(ctx);
+    if (!granted) {
+      return;
+    }
+    await this.asr.start();
+  }
+
+  /** AI 解析一句话 → 草稿 → 直接写入 iPhone 日历（字段完整，人工可先核对 voiceText）。 */
+  private async onParseAndSend(): Promise<void> {
+    if (!this.apiKey.trim()) {
+      this.aiStatus = '请先填入并保存 DeepSeek API Key';
+      return;
+    }
+    if (!this.voiceText.trim()) {
+      this.aiStatus = '请先说话或输入一句日程描述';
+      return;
+    }
+    this.aiBusy = true;
+    this.aiStatus = 'AI 解析中…';
+    this.parser.setApiKey(this.apiKey);
+    const res: ParseResult = await this.parser.parse(this.voiceText, this.todayText());
+    if (!res.ok || res.draft === null) {
+      this.aiBusy = false;
+      this.aiStatus = '✗ ' + res.message;
+      return;
+    }
+    const draft: ScheduleDraft = res.draft as ScheduleDraft;
+    this.aiStatus = '✓ 已解析：' + draft.title + '（' + draft.timeRaw + '），正在写入…';
+    await this.sendDraft(draft);
+  }
+
+  private refresh(): void {
+    this.connected = BleLinkService.shared.isConnected();
+    const service: CalendarCommandService = CalendarCommandService.shared;
+    this.status = service.status;
+    this.sending = service.sending;
+    this.lastRequestId = service.lastRequestId;
+    this.lastAck = service.lastAck;
+    this.canResend = service.canResend();
+    const result: CalendarResult | null = service.lastResult;
+    this.resultDetail = result !== null ? result.detail : '';
+    this.resultFailed = result !== null && result.status === 'failed';
+  }
+
+  private onCommandChange(value: string): void {
+    this.command = value;
+    if (!this.targetManuallySelected) {
+      const inferred: CalendarParseResult =
+        CalendarCommandParser.parse(value, -1);
+      this.targetIndex = inferred.target;
+    }
+    this.applyPreview(this.targetIndex);
+  }
+
+  private selectTarget(index: number): void {
+    this.targetIndex = index;
+    this.targetManuallySelected = true;
+    this.applyPreview(index);
+  }
+
+  private useExample(value: string, target: number): void {
+    this.command = value;
+    this.targetIndex = target;
+    this.targetManuallySelected = true;
+    this.applyPreview(target);
+  }
+
+  private applyPreview(target: number): void {
+    const preview: CalendarParseResult =
+      CalendarCommandParser.parse(this.command, target);
+    this.previewTitle = preview.title;
+    this.previewStart = preview.startLabel;
+    this.previewDuration = `${preview.durationMinutes} 分钟`;
+    this.previewAlarm = preview.alarmMinutesBefore > 0
+      ? `提前 ${preview.alarmMinutesBefore} 分钟`
+      : '不提前';
+    this.previewTarget = calendarTargetLabel(preview.target);
+    this.previewDisplay = preview.displayText;
+  }
+
+  /**
+   * 新建日程：走 HTTP 18084（与拉取/改/删同一条已验证可用的链路）。
+   * 之前走 BLE 0x40 整帧写入，GATT 返回成功但帧到不了 iOS handler、
+   * 不回 0x31 ACK，导致 4 秒超时；HTTP 通道已被拉取/同步证明可用。
+   */
+  private async send(): Promise<void> {
+    if (this.sending) return;
+    this.message = '';
+    const ip: string = await this.resolveIp();
+    if (ip.length === 0) {
+      this.message = '获取 iPhone IP 失败：请连接蓝牙，或在下方手动填写 IP 后重试。';
+      return;
+    }
+    const parse: CalendarParseResult =
+      CalendarCommandParser.parse(this.command, this.targetIndex);
+    const start: Date = new Date(parse.startEpochSeconds * 1000);
+    const end: Date = new Date(
+      (parse.startEpochSeconds + parse.durationMinutes * 60) * 1000
+    );
+    const payload: CalendarEventPayload = {
+      title: parse.title,
+      start: toISOStringLocal(start),
+      end: toISOStringLocal(end),
+      notes: '',
+      location: '',
+      calendarName: '',
+      uid: 'hcal-' + Date.now().toString(),
+      reminderMinutes: parse.alarmMinutesBefore > 0 ? parse.alarmMinutesBefore : 0,
+      recurrence: ''
+    };
+    this.lanBusy = true;
+    this.message = '正在写入 iPhone 日历…';
+    try {
+      const res = await CalendarSyncService.shared.create(ip, payload);
+      this.message = res.ok
+        ? '✓ 已写入 iPhone 日历：' + res.message
+        : '✗ 写入失败（HTTP ' + res.code + '）：' + res.message;
+    } catch (e) {
+      this.message = '✗ 写入异常：' + (e as Error).message;
+    } finally {
+      this.lanBusy = false;
+    }
+  }
+
+  /**
+   * 发送一条 AI 解析出来的日程草稿（走 HTTP，字段更完整：地点/备注/提醒/重复）。
+   */
+  private async sendDraft(draft: ScheduleDraft): Promise<void> {
+    if (this.aiBusy) return;
+    const ip: string = await this.resolveIp();
+    if (ip.length === 0) {
+      this.aiStatus = '✗ 获取 iPhone IP 失败，请在下方填写 IP';
+      return;
+    }
+    const start: Date = new Date(
+      draft.date + 'T' + draft.startTime + ':00'
+    );
+    let end: Date = new Date(draft.date + 'T' + draft.endTime + ':00');
+    if (!Number.isFinite(end.getTime()) || end.getTime() <= start.getTime()) {
+      end = new Date(start.getTime() + 60 * 60 * 1000);
+    }
+    const payload: CalendarEventPayload = {
+      title: draft.title,
+      start: toISOStringLocal(start),
+      end: toISOStringLocal(end),
+      notes: draft.notes,
+      location: draft.location,
+      calendarName: draft.calendarName,
+      uid: 'hcal-' + Date.now().toString(),
+      reminderMinutes: draft.reminderMinutes > 0 ? draft.reminderMinutes : 0,
+      recurrence: this.recurrenceEnum(draft.recurrence)
+    };
+    this.aiBusy = true;
+    this.aiStatus = '正在写入 iPhone 日历…';
+    try {
+      const res = await CalendarSyncService.shared.create(ip, payload);
+      this.aiStatus = res.ok
+        ? '✓ 已写入 iPhone 日历：' + draft.title
+        : '✗ 写入失败（HTTP ' + res.code + '）：' + res.message;
+    } catch (e) {
+      this.aiStatus = '✗ 写入异常：' + (e as Error).message;
+    } finally {
+      this.aiBusy = false;
+    }
+  }
+
+  /** 中文重复词转 iOS 枚举。 */
+  private recurrenceEnum(cn: string): string {
+    if (cn === '每天') return 'daily';
+    if (cn === '每周') return 'weekly';
+    if (cn === '每两周') return 'biweekly';
+    if (cn === '每月') return 'monthly';
+    if (cn === '每年') return 'yearly';
+    return '';
+  }
+
+  // —— LAN 读/改/删 + 同步 ——
+
+  /** 从 BLE 端点自动解析出 iPhone IP；失败给出提示。 */
+  private async resolveIp(): Promise<string> {
+    if (this.ip.trim().length > 0) {
+      return this.ip.trim();
+    }
+    const found: string = await CalendarSyncService.shared.refreshIp();
+    if (found.length > 0) {
+      this.ip = found;
+    }
+    return found;
+  }
+
+  private async testConnection(): Promise<void> {
+    if (this.lanBusy) return;
+    this.lanBusy = true;
+    this.lanStatus = '测试中…';
+    try {
+      const ip = await this.resolveIp();
+      if (ip.length === 0) {
+        this.lanStatus = '未获取到 iPhone IP：请先连接星河桥蓝牙，或手动填写 IP';
+        return;
+      }
+      const ok: boolean = await CalendarSyncService.shared.ping(ip);
+      this.lanStatus = ok
+        ? '连接成功（18084 服务可达）'
+        : '连接失败：请确认 iPhone 星河桥已开启「日程同步」且在同一 WiFi';
+    } finally {
+      this.lanBusy = false;
+    }
+  }
+
+  /** 拉取时间窗口：今天 00:00 前 1 天 ~ 后 30 天。 */
+  private dateWindow(): [string, string] {
+    const now = new Date();
+    const from = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const to = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    from.setHours(0, 0, 0, 0);
+    to.setHours(23, 59, 59, 0);
+    return [toISOStringLocal(from), toISOStringLocal(to)];
+  }
+
+  private async fetchEvents(): Promise<void> {
+    if (this.lanBusy) return;
+    this.lanBusy = true;
+    this.lanStatus = '拉取中…';
+    try {
+      const ip = await this.resolveIp();
+      if (ip.length === 0) {
+        this.lanStatus = '未获取到 iPhone IP，请先连接蓝牙或手动填写';
+        return;
+      }
+      const win = this.dateWindow();
+      const result = await CalendarSyncService.shared.fetch(ip, win[0], win[1]);
+      if (!result.ok) {
+        this.events = [];
+        this.lanStatus = '拉取失败：' + result.message;
+        return;
+      }
+      this.events = result.events;
+      this.lanStatus = `已拉取 ${result.events.length} 条日程`;
+    } finally {
+      this.lanBusy = false;
+    }
+  }
+
+  /** 选中一条日程，把字段带进编辑框。 */
+  private selectEvent(ev: NearFieldEvent): void {
+    this.selectedUid = ev.uid;
+    this.editTitle = ev.title;
+    this.editStart = ev.start;
+    this.editEnd = ev.end;
+    this.editNotes = ev.notes;
+    this.editLocation = ev.location;
+    this.editReminder = ev.reminderMinutes > 0 ? `${ev.reminderMinutes}` : '';
+  }
+
+  private buildPayload(): CalendarEventPayload | null {
+    if (this.selectedUid.length === 0) {
+      this.lanStatus = '请先从列表选择一条日程';
+      return null;
+    }
+    const startMs = new Date(this.editStart.trim()).getTime();
+    const endMs = new Date(this.editEnd.trim()).getTime();
+    if (isNaN(startMs) || isNaN(endMs) || endMs <= startMs) {
+      this.lanStatus = '开始/结束时间格式无效或结束早于开始';
+      return null;
+    }
+    const reminder = Number.parseInt(this.editReminder.trim(), 10);
+    const payload: CalendarEventPayload = {
+      title: this.editTitle.trim().length > 0 ? this.editTitle.trim() : '（未命名日程）',
+      start: this.editStart.trim(),
+      end: this.editEnd.trim(),
+      uid: this.selectedUid
+    };
+    if (this.editNotes.trim().length > 0) payload.notes = this.editNotes.trim();
+    if (this.editLocation.trim().length > 0) payload.location = this.editLocation.trim();
+    if (!isNaN(reminder) && reminder > 0) payload.reminderMinutes = reminder;
+    return payload;
+  }
+
+  private async applyUpdate(): Promise<void> {
+    if (this.lanBusy) return;
+    const payload = this.buildPayload();
+    if (payload === null) return;
+    this.lanBusy = true;
+    this.lanStatus = '修改中…';
+    try {
+      const ip = await this.resolveIp();
+      if (ip.length === 0) {
+        this.lanStatus = '未获取到 iPhone IP';
+        return;
+      }
+      const result = await CalendarSyncService.shared.update(ip, payload);
+      this.lanStatus = result.ok ? '修改成功' : '修改失败：' + result.message;
+      if (result.ok) await this.fetchEvents();
+    } finally {
+      this.lanBusy = false;
+    }
+  }
+
+  private async removeEvent(): Promise<void> {
+    if (this.lanBusy) return;
+    if (this.selectedUid.length === 0) {
+      this.lanStatus = '请先从列表选择一条日程';
+      return;
+    }
+    this.lanBusy = true;
+    this.lanStatus = '删除中…';
+    try {
+      const ip = await this.resolveIp();
+      if (ip.length === 0) {
+        this.lanStatus = '未获取到 iPhone IP';
+        return;
+      }
+      const result = await CalendarSyncService.shared.remove(ip, this.selectedUid);
+      this.lanStatus = result.ok ? '删除成功' : '删除失败：' + result.message;
+      if (result.ok) {
+        this.selectedUid = '';
+        this.editTitle = '';
+        await this.fetchEvents();
+      }
+    } finally {
+      this.lanBusy = false;
+    }
+  }
+
+  /** 拉取 iPhone 日程并写回华为本机日历（前台即时可靠）。 */
+  private async syncToLocal(): Promise<void> {
+    if (this.lanBusy) return;
+    this.lanBusy = true;
+    this.syncStatus = '同步中…';
+    try {
+      const ip = await this.resolveIp();
+      if (ip.length === 0) {
+        this.syncStatus = '未获取到 iPhone IP，请先连接蓝牙或手动填写';
+        return;
+      }
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const win = this.dateWindow();
+      const result = await CalendarSyncService.shared.syncToLocal(ctx, ip, win[0], win[1]);
+      if (!result.read.ok) {
+        this.syncStatus = '拉取失败：' + result.read.message;
+        return;
+      }
+      if (result.sync === null) {
+        this.syncStatus = '未知同步错误';
+        return;
+      }
+      this.syncStatus = result.sync.ok
+        ? '同步成功：' + result.sync.message
+        : '同步未完全成功：' + result.sync.message;
+      this.events = result.read.events;
+    } finally {
+      this.lanBusy = false;
+    }
+  }
+
+  @Builder
+  targetButton(label: string, index: number) {
+    Text(label)
+      .fontSize(13)
+      .fontWeight(this.targetIndex === index
+        ? FontWeight.Medium
+        : FontWeight.Normal)
+      .fontColor(this.targetIndex === index ? Color.White : FEATURE_SECONDARY)
+      .textAlign(TextAlign.Center)
+      .layoutWeight(1)
+      .height(36)
+      .borderRadius(18)
+      .backgroundColor(this.targetIndex === index ? FEATURE_BLUE : '#EEF3F8')
+      .onClick(() => {
+        this.selectTarget(index);
+      })
+  }
+
+  build() {
+    Column() {
+      PageHeader({
+        title: '日程',
+        subtitle: '在 iPhone 日历建日程并同步到华为'
+      })
+      Scroll() {
+        Column({ space: 14 }) {
+          FeatureIntro({
+            title: '日程',
+            status: this.connected ? '即用' : '等待蓝牙',
+            tone: this.connected ? 'green' : 'amber',
+            connected: this.connected,
+            steps: [
+              '先在首页或设备页连接 iPhone 星河桥蓝牙。',
+              '输入一句话，例如“帮我设置明天上午9点的会议日程”。',
+              '确认解析预览后发送；iPhone 会请求日历权限。'
+            ],
+            note: '新建/拉取/修改/删除/同步均走局域网 18084：需 iPhone 星河桥开启「日程同步」且在同一 WiFi。提醒事项暂不支持，统一按日历事件写入。',
+            onConnect: () => {
+              router.pushUrl({ url: 'pages/DevicePage' });
+            }
+          })
+
+          Column({ space: 10 }) {
+            Row() {
+              Text('一句话命令')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(FEATURE_INK)
+                .layoutWeight(1)
+              StatusChip({
+                text: this.connected ? 'BLE 已连接' : '未连接',
+                tone: this.connected ? 'green' : 'amber'
+              })
+            }
+            .width('100%')
+            TextArea({
+              text: this.command,
+              placeholder: '例如：明天下午3点半提醒我交材料'
+            })
+              .height(88)
+              .fontSize(14)
+              .backgroundColor('#EEF3F8')
+              .borderRadius(12)
+              .padding(12)
+              .onChange((value: string) => {
+                this.onCommandChange(value);
+              })
+            Row({ space: 8 }) {
+              Button('明天9点会议')
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(11)
+                .fontColor(FEATURE_BLUE)
+                .backgroundColor('#E9F2FF')
+                .borderRadius(17)
+                .onClick(() => {
+                  this.useExample('帮我设置明天上午9点的会议日程', 0);
+                })
+              Button('下午3点半提醒')
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(11)
+                .fontColor(FEATURE_BLUE)
+                .backgroundColor('#E9F2FF')
+                .borderRadius(17)
+                .onClick(() => {
+                  this.useExample('明天下午3点半提醒我交材料', 1);
+                })
+              Button('明天九点半')
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(11)
+                .fontColor(FEATURE_BLUE)
+                .backgroundColor('#E9F2FF')
+                .borderRadius(17)
+                .onClick(() => {
+                  this.useExample('明天上午九点半的会议日程', 0);
+                })
+            }
+            .width('100%')
+            Row({ space: 8 }) {
+              this.targetButton('日历', 0)
+              this.targetButton('提醒事项', 1)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor(FEATURE_CARD)
+          .borderRadius(16)
+          .border({ width: 1, color: FEATURE_LINE })
+
+          // —— AI 语音一句话（语音识别 + DeepSeek 解析 + 直接写入）——
+          Column({ space: 10 }) {
+            Row() {
+              Text('语音一句话建日程')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(FEATURE_INK)
+                .layoutWeight(1)
+              StatusChip({
+                text: this.listening ? '聆听中' : '待命',
+                tone: this.listening ? 'red' : 'gray'
+              })
+            }
+            .width('100%')
+            Text('说一句“明天下午三点和张三在星巴克开会，提前半小时提醒”，AI 解析后直接写入 iPhone 日历。')
+              .fontSize(11.5)
+              .fontColor(FEATURE_SECONDARY)
+              .lineHeight(17)
+              .width('100%')
+
+            Row() {
+              TextInput({ placeholder: 'DeepSeek API Key（sk-...）', text: $$this.apiKey })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor('#EEF3F8')
+                .borderRadius(10)
+              Button('保存')
+                .width(64)
+                .height(40)
+                .fontSize(12)
+                .fontColor(Color.White)
+                .backgroundColor(FEATURE_BLUE)
+                .borderRadius(10)
+                .onClick(() => { this.onSaveKey(); })
+            }
+            .width('100%')
+
+            Button(this.listening ? '■ 停止并识别' : '● 点此开始说话')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontColor(Color.White)
+              .backgroundColor(this.listening ? FEATURE_RED : FEATURE_BLUE)
+              .borderRadius(20)
+              .enabled(!this.aiBusy)
+              .onClick(() => {
+                this.onToggleListen();
+              })
+
+            TextInput({
+              placeholder: '语音识别结果 / 也可手动输入一句话',
+              text: $$this.voiceText
+            })
+              .width('100%')
+              .height(56)
+              .fontSize(13)
+              .backgroundColor('#EEF3F8')
+              .borderRadius(10)
+
+            if (this.asrDebug.length > 0) {
+              Text('识别回调：' + this.asrDebug)
+                .fontSize(10)
+                .fontColor(FEATURE_SECONDARY)
+                .width('100%')
+            }
+
+            Button(this.aiBusy ? '处理中…' : 'AI 解析并写入 iPhone 日历')
+              .width('100%')
+              .height(42)
+              .fontSize(14)
+              .fontColor(Color.White)
+              .backgroundColor(FEATURE_GREEN)
+              .borderRadius(21)
+              .enabled(!this.aiBusy)
+              .onClick(() => {
+                this.onParseAndSend();
+              })
+
+            if (this.aiStatus.length > 0) {
+              Text(this.aiStatus)
+                .fontSize(12)
+                .fontColor(this.aiStatus.startsWith('✗') ? FEATURE_RED : FEATURE_GREEN)
+                .lineHeight(17)
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor(FEATURE_CARD)
+          .borderRadius(16)
+          .border({ width: 1, color: FEATURE_LINE })
+
+          Column({ space: 10 }) {
+            Row() {
+              Text('解析预览')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(FEATURE_INK)
+                .layoutWeight(1)
+              StatusChip({
+                text: this.previewTarget,
+                tone: this.targetIndex === 1 ? 'amber' : 'blue'
+              })
+            }
+            .width('100%')
+            InfoRow({ label: '标题', value: this.previewTitle })
+            InfoRow({ label: '开始', value: this.previewStart })
+            InfoRow({ label: '时长', value: this.previewDuration })
+            InfoRow({ label: '提前提醒', value: this.previewAlarm })
+            Text(this.previewDisplay)
+              .fontSize(12)
+              .fontColor(FEATURE_SECONDARY)
+              .lineHeight(18)
+              .width('100%')
+              .padding(10)
+              .backgroundColor('#F5F8FC')
+              .borderRadius(10)
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor(FEATURE_CARD)
+          .borderRadius(16)
+          .border({ width: 1, color: FEATURE_LINE })
+
+          Column({ space: 10 }) {
+            Row() {
+              Text('发送状态')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(FEATURE_INK)
+                .layoutWeight(1)
+              StatusChip({
+                text: this.lanBusy
+                  ? '发送中'
+                  : (this.message.startsWith('✓') ? '已写入' : '待发送'),
+                tone: this.lanBusy ? 'blue'
+                  : (this.message.startsWith('✓') ? 'green' : 'gray')
+              })
+            }
+            .width('100%')
+            InfoRow({
+              label: '目标 IP',
+              value: this.ip.length > 0 ? this.ip : '蓝牙自动发现（未连接可手填）'
+            })
+            if (this.message.length > 0) {
+              Text(this.message)
+                .fontSize(12)
+                .fontColor(this.message.startsWith('✗') ? FEATURE_RED : FEATURE_GREEN)
+                .lineHeight(18)
+                .width('100%')
+                .padding(10)
+                .backgroundColor(this.message.startsWith('✗') ? '#FDE8E4' : '#EAF7EF')
+                .borderRadius(10)
+            }
+            Button(this.lanBusy ? '正在发送…' : '发送日程（写入 iPhone 日历）')
+              .width('100%')
+              .height(46)
+              .fontSize(15)
+              .fontColor(Color.White)
+              .backgroundColor(FEATURE_BLUE)
+              .borderRadius(23)
+              .enabled(!this.lanBusy)
+              .onClick(() => {
+                this.send();
+              })
+            Text('说明：新建走局域网 18084（与拉取/修改/删除同一通道，已验证可用）。' +
+              'IP 由蓝牙自动发现；若获取失败，请在下方“管理 iPhone 日程”里手动填写后重试。')
+              .fontSize(11)
+              .fontColor(FEATURE_SECONDARY)
+              .lineHeight(17)
+              .width('100%')
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor(FEATURE_CARD)
+          .borderRadius(16)
+          .border({ width: 1, color: FEATURE_LINE })
+
+          // —— 读/改/删 + 同步到华为日历 ——
+          Column({ space: 10 }) {
+            Row() {
+              Text('管理 iPhone 日程')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(FEATURE_INK)
+                .layoutWeight(1)
+              StatusChip({
+                text: this.ip.length > 0 ? 'IP 已获取' : 'IP 待获取',
+                tone: this.ip.length > 0 ? 'green' : 'amber'
+              })
+            }
+            .width('100%')
+
+            Text('通过局域网 18084 端口读取/修改/删除 iPhone 日程。IP 由蓝牙自动发现，也可手动填写。')
+              .fontSize(11)
+              .fontColor(FEATURE_SECONDARY)
+              .lineHeight(17)
+              .width('100%')
+
+            TextInput({ text: this.ip, placeholder: 'iPhone IP（留空则自动获取）' })
+              .height(40)
+              .fontSize(13)
+              .backgroundColor('#EEF3F8')
+              .borderRadius(10)
+              .onChange((value: string) => {
+                this.ip = value;
+              })
+
+            Row({ space: 8 }) {
+              Button('测试连接')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(13)
+                .fontColor(FEATURE_BLUE)
+                .backgroundColor('#E9F2FF')
+                .borderRadius(19)
+                .enabled(!this.lanBusy)
+                .onClick(() => this.testConnection())
+              Button('拉取日程')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(13)
+                .fontColor(Color.White)
+                .backgroundColor(FEATURE_BLUE)
+                .borderRadius(19)
+                .enabled(!this.lanBusy)
+                .onClick(() => this.fetchEvents())
+            }
+            .width('100%')
+
+            if (this.lanStatus.length > 0) {
+              Text(this.lanStatus)
+                .fontSize(12)
+                .fontColor(FEATURE_SECONDARY)
+                .lineHeight(18)
+                .width('100%')
+            }
+
+            if (this.events.length > 0) {
+              Text(`日程列表（${this.events.length} 条，点选进入编辑）`)
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(FEATURE_INK)
+                .width('100%')
+              List({ space: 8 }) {
+                ForEach(this.events, (ev: NearFieldEvent) => {
+                  ListItem() {
+                    Row() {
+                      Column({ space: 2 }) {
+                        Text(ev.title)
+                          .fontSize(13)
+                          .fontColor(FEATURE_INK)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(ev.start)
+                          .fontSize(11)
+                          .fontColor(FEATURE_SECONDARY)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      }
+                      .layoutWeight(1)
+                      .alignItems(HorizontalAlign.Start)
+                      if (this.selectedUid === ev.uid) {
+                        Text('已选')
+                          .fontSize(11)
+                          .fontColor(Color.White)
+                          .backgroundColor(FEATURE_BLUE)
+                          .borderRadius(10)
+                          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                      }
+                    }
+                    .width('100%')
+                    .padding(10)
+                    .backgroundColor(this.selectedUid === ev.uid ? '#E9F2FF' : '#F5F8FC')
+                    .borderRadius(10)
+                    .onClick(() => this.selectEvent(ev))
+                  }
+                }, (ev: NearFieldEvent) => ev.uid)
+              }
+              .width('100%')
+              .height(160)
+            }
+
+            if (this.selectedUid.length > 0) {
+              Column({ space: 8 }) {
+                Text('编辑选中日程')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(FEATURE_INK)
+                  .width('100%')
+                TextInput({ text: this.editTitle, placeholder: '标题' })
+                  .height(38).fontSize(13).backgroundColor('#EEF3F8').borderRadius(10)
+                  .onChange((v: string) => { this.editTitle = v; })
+                TextInput({ text: this.editStart, placeholder: '开始 ISO8601，如 2026-12-16T09:00:00+08:00' })
+                  .height(38).fontSize(12).backgroundColor('#EEF3F8').borderRadius(10)
+                  .onChange((v: string) => { this.editStart = v; })
+                TextInput({ text: this.editEnd, placeholder: '结束 ISO8601' })
+                  .height(38).fontSize(12).backgroundColor('#EEF3F8').borderRadius(10)
+                  .onChange((v: string) => { this.editEnd = v; })
+                TextInput({ text: this.editNotes, placeholder: '备注' })
+                  .height(38).fontSize(13).backgroundColor('#EEF3F8').borderRadius(10)
+                  .onChange((v: string) => { this.editNotes = v; })
+                TextInput({ text: this.editLocation, placeholder: '地点' })
+                  .height(38).fontSize(13).backgroundColor('#EEF3F8').borderRadius(10)
+                  .onChange((v: string) => { this.editLocation = v; })
+                TextInput({ text: this.editReminder, placeholder: '提前提醒分钟数（留空为不提醒）' })
+                  .height(38).fontSize(13).backgroundColor('#EEF3F8').borderRadius(10)
+                  .onChange((v: string) => { this.editReminder = v; })
+                Row({ space: 8 }) {
+                  Button('保存修改')
+                    .layoutWeight(1).height(38).fontSize(13)
+                    .fontColor(Color.White).backgroundColor(FEATURE_BLUE).borderRadius(19)
+                    .enabled(!this.lanBusy)
+                    .onClick(() => this.applyUpdate())
+                  Button('删除日程')
+                    .layoutWeight(1).height(38).fontSize(13)
+                    .fontColor(FEATURE_RED).backgroundColor('#FDE8E4').borderRadius(19)
+                    .enabled(!this.lanBusy)
+                    .onClick(() => this.removeEvent())
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .padding(12)
+              .backgroundColor('#F5F8FC')
+              .borderRadius(12)
+            }
+
+            Row() {
+              Button('同步到华为日历')
+                .layoutWeight(1)
+                .height(42)
+                .fontSize(14)
+                .fontColor(Color.White)
+                .backgroundColor(FEATURE_GREEN)
+                .borderRadius(21)
+                .enabled(!this.lanBusy)
+                .onClick(() => this.syncToLocal())
+            }
+            .width('100%')
+            if (this.syncStatus.length > 0) {
+              Text(this.syncStatus)
+                .fontSize(12)
+                .fontColor(FEATURE_SECONDARY)
+                .lineHeight(18)
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(16)
+          .backgroundColor(FEATURE_CARD)
+          .borderRadius(16)
+          .border({ width: 1, color: FEATURE_LINE })
+
+          if (this.message.length > 0) {
+            Text(this.message)
+              .fontSize(12)
+              .fontColor(this.message.startsWith('✗') ? FEATURE_RED : FEATURE_GREEN)
+              .lineHeight(18)
+              .width('100%')
+              .padding(12)
+              .backgroundColor(FEATURE_CARD)
+              .borderRadius(12)
+          }
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, bottom: 28 })
+      }
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(FEATURE_BG)
+  }
+}

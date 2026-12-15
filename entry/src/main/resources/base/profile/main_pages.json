@@ -11,6 +11,7 @@
     "pages/DevicePage",
     "pages/Stage0Page",
     "pages/BilibiliLoginPage",
-    "pages/SharePage"
+    "pages/SharePage",
+    "pages/SchedulePage"
   ]
 }

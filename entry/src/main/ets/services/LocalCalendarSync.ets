@@ -1,0 +1,230 @@
+import { calendarManager } from '@kit.CalendarKit';
+import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { NearFieldEvent } from './CalendarBridgeClient';
+
+/**
+ * 把 iPhone（近场拉取）的日程同步进华为本机系统日历。
+ *
+ * 设计要点：
+ * - 写入系统「默认日历」（用户已选：不新建专用日历）。
+ * - 幂等：每条日程的 description 末尾埋一个不可见标记 [xhbid:<uid>]，
+ *   同步前按标题+时间窗口查出已有事件，带同一标记的视为同一条 → updateEvent，否则 addEvent。
+ *   （HarmonyOS 的 Event.identifier 不支持自定义写入，故用 description 标记做稳定键。）
+ * - 权限：READ_CALENDAR + WRITE_CALENDAR，需动态申请（user_grant）。
+ * - 时间：HarmonyOS 用毫秒时间戳；iPhone 传来的是 ISO8601 字符串，这里 new Date() 转换。
+ * - 提醒：reminderTime = [提前分钟数]；重复：recurrenceRule（英文枚举 → RecurrenceFrequency）。
+ *
+ * 说明：这是「尽力而为」的单向同步（苹果→华为）。后台周期性触发的准点性受系统省电策略限制，
+ * 需真机验证；前台「立即同步」按钮则即时可靠。
+ */
+
+/** 同步结果统计。 */
+export interface SyncSummary {
+  ok: boolean;
+  message: string;
+  added: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+}
+
+/** 埋在 description 里的幂等标记前缀。 */
+const TAG_PREFIX = '[xhbid:';
+const TAG_SUFFIX = ']';
+
+export class LocalCalendarSync {
+  private manager: calendarManager.CalendarManager | undefined = undefined;
+  private calendar: calendarManager.Calendar | undefined = undefined;
+
+  /** 异常转可读文本（BusinessError 直接 String 会得到 [Object Object]）。 */
+  private errText(e: Object): string {
+    const err = e as BusinessError;
+    if (err && typeof err.code === 'number' && typeof err.message === 'string') {
+      return '[' + err.code + '] ' + err.message;
+    }
+    return String(e);
+  }
+
+  /** 动态申请日历读写权限。返回是否都已授权。 */
+  async requestPermission(context: common.UIAbilityContext): Promise<boolean> {
+    const atManager = abilityAccessCtrl.createAtManager();
+    const perms: Permissions[] = [
+      'ohos.permission.READ_CALENDAR',
+      'ohos.permission.WRITE_CALENDAR'
+    ];
+    try {
+      const res = await atManager.requestPermissionsFromUser(context, perms);
+      // 两个权限都要 granted
+      let all = res.authResults.length >= perms.length;
+      for (let i = 0; i < res.authResults.length; i++) {
+        if (res.authResults[i] !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+          all = false;
+        }
+      }
+      return all;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 获取系统默认日历实例（懒加载）。 */
+  private async ensureCalendar(context: common.UIAbilityContext): Promise<calendarManager.Calendar> {
+    if (this.calendar) {
+      return this.calendar;
+    }
+    if (!this.manager) {
+      this.manager = calendarManager.getCalendarManager(context);
+    }
+    // 无参 getCalendar 返回默认日历
+    this.calendar = await this.manager.getCalendar();
+    return this.calendar;
+  }
+
+  /** 从 description 里取出苹果 uid；没有标记返回空串。 */
+  private extractUid(desc: string): string {
+    const idx = desc.lastIndexOf(TAG_PREFIX);
+    if (idx < 0) { return ''; }
+    const rest = desc.slice(idx + TAG_PREFIX.length);
+    const end = rest.indexOf(TAG_SUFFIX);
+    if (end < 0) { return ''; }
+    return rest.slice(0, end);
+  }
+
+  /** 把苹果 ISO8601 时间转毫秒时间戳；失败返回 NaN。 */
+  private toMillis(iso: string): number {
+    const t = new Date(iso).getTime();
+    return t;
+  }
+
+  /** 英文重复枚举 → HarmonyOS RecurrenceFrequency；无法识别返回 undefined。 */
+  private recurrence(raw: string | undefined): calendarManager.RecurrenceRule | undefined {
+    if (!raw || raw.length === 0) { return undefined; }
+    let freq: calendarManager.RecurrenceFrequency | undefined = undefined;
+    switch (raw) {
+      case 'daily': freq = calendarManager.RecurrenceFrequency.DAILY; break;
+      case 'weekly': freq = calendarManager.RecurrenceFrequency.WEEKLY; break;
+      case 'biweekly': freq = calendarManager.RecurrenceFrequency.WEEKLY; break;
+      case 'monthly': freq = calendarManager.RecurrenceFrequency.MONTHLY; break;
+      case 'yearly': freq = calendarManager.RecurrenceFrequency.YEARLY; break;
+      default: freq = undefined; break;
+    }
+    if (freq === undefined) { return undefined; }
+    const rule: calendarManager.RecurrenceRule = {
+      recurrenceFrequency: freq,
+      interval: raw === 'biweekly' ? 2 : 1
+    };
+    return rule;
+  }
+
+  /** 组装一条 HarmonyOS Event。description 末尾埋 uid 标记。 */
+  private buildEvent(ev: NearFieldEvent, id: number | undefined): calendarManager.Event | undefined {
+    const start = this.toMillis(ev.start);
+    const end = this.toMillis(ev.end);
+    if (isNaN(start) || isNaN(end) || end <= start) { return undefined; }
+
+    const tag = TAG_PREFIX + (ev.uid ? ev.uid : ev.title + '|' + ev.start) + TAG_SUFFIX;
+    const baseDesc = (ev.notes && ev.notes.length > 0 ? ev.notes : '') + '\n' + tag;
+
+    const event: calendarManager.Event = {
+      type: calendarManager.EventType.NORMAL,
+      title: ev.title,
+      startTime: start,
+      endTime: end,
+      description: baseDesc,
+      timeZone: 'Asia/Shanghai'
+    };
+    if (id !== undefined) {
+      event.id = id;
+    }
+    if (ev.location && ev.location.length > 0) {
+      const loc: calendarManager.Location = { location: ev.location };
+      event.location = loc;
+    }
+    if (ev.reminderMinutes > 0) {
+      event.reminderTime = [Math.floor(ev.reminderMinutes)];
+    }
+    const rule = this.recurrence(ev.recurrence);
+    if (rule) {
+      event.recurrenceRule = rule;
+    }
+    return event;
+  }
+
+  /**
+   * 把一批 iPhone 日程同步进系统默认日历。
+   * 前置：调用方已确保权限与网络。这里只做日历写入。
+   */
+  async syncEvents(context: common.UIAbilityContext, events: NearFieldEvent[]): Promise<SyncSummary> {
+    const summary: SyncSummary = {
+      ok: false, message: '', added: 0, updated: 0, skipped: 0, failed: 0
+    };
+    // 1. 取系统默认日历实例
+    let calendar: calendarManager.Calendar;
+    try {
+      calendar = await this.ensureCalendar(context);
+    } catch (e) {
+      summary.ok = false;
+      summary.message = '获取日历实例失败：' + this.errText(e);
+      return summary;
+    }
+
+    // 2. 查现有事件用于幂等匹配。
+    // 坑：getEvents(undefined, keys) 给第一个可选参数显式传 undefined，
+    // 真机会抛 401 "type error"（参数类型错误，不是权限问题，权限不足是 201）。
+    // 用官方无参重载，默认就返回 id/title/startTime/endTime/description 等全部字段。
+    let existing: calendarManager.Event[] = [];
+    try {
+      existing = await calendar.getEvents();
+    } catch (e) {
+      summary.ok = false;
+      summary.message = '查询本机日历失败：' + this.errText(e);
+      return summary;
+    }
+
+    try {
+
+      // 建索引：uid 标记 → 本地 event id
+      const index = new Map<string, number>();
+      for (let i = 0; i < existing.length; i++) {
+        const e = existing[i];
+        const uid = this.extractUid(e.description ? e.description : '');
+        if (uid.length > 0 && e.id !== undefined) {
+          index.set(uid, e.id);
+        }
+      }
+
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        const uid = ev.uid ? ev.uid : ev.title + '|' + ev.start;
+        const localId = index.get(uid);
+        const event = this.buildEvent(ev, localId);
+        if (!event) {
+          summary.skipped++;
+          continue;
+        }
+        try {
+          if (localId !== undefined) {
+            await calendar.updateEvent(event);
+            summary.updated++;
+          } else {
+            const newId: number = await calendar.addEvent(event);
+            index.set(uid, newId);
+            summary.added++;
+          }
+        } catch (e) {
+          summary.failed++;
+        }
+      }
+
+      summary.ok = summary.failed === 0;
+      summary.message = '新增 ' + summary.added + ' / 更新 ' + summary.updated +
+        ' / 跳过 ' + summary.skipped + ' / 失败 ' + summary.failed;
+      return summary;
+    } catch (e) {
+      summary.ok = false;
+      summary.message = '同步失败：' + this.errText(e);
+      return summary;
+    }
+  }
+}

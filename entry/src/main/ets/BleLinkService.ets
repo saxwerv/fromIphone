@@ -29,6 +29,7 @@ const CONNECT_TIMEOUT_MS: number = 6000;
 const SERVICE_DISCOVERY_ATTEMPTS: number = 3;
 const SERVICE_DISCOVERY_RETRY_MS: number = 250;
 const RECONNECT_DELAY_MS: number = 3000;
+const CALENDAR_ACK_TIMEOUT_MS: number = 4000;
 const PREF_NAME: string = 'clipboard_sync';
 const KEY_DIRECT_HOST: string = 'clipboardDirectHost';
 const KEY_DIRECT_PORT: string = 'clipboardDirectPort';
@@ -66,6 +67,28 @@ export interface BleContentPush {
   title: string;
   createdAt: number;
   deliveryId?: number;
+}
+
+/**
+ * 0x40 日程命令帧（协议 v1，与 BLELive 严格一致）：
+ *   0 frameType=0x40 | 1 version=0x01 | 2 target | 3 flags
+ *   4 requestId(u32 LE) | 8 startEpochSeconds(u32 LE)
+ *   12 durationMinutes(u16 LE) | 14 alarmMinutesBefore(u16 LE)
+ *   16 titleUtf8(1..120 bytes)
+ * startEpochSeconds 是设备本地时区解析后的绝对 Unix 秒。
+ */
+export interface BleCalendarCommand {
+  target: number;
+  startEpochSeconds: number;
+  durationMinutes: number;
+  alarmMinutesBefore: number;
+  title: string;
+}
+
+export interface CalendarCommandAck {
+  requestId: number;
+  written: boolean;
+  acknowledged: boolean;
 }
 
 interface ContentPushPayload {
@@ -481,6 +504,175 @@ export class BleLinkService {
     const value: number = this.nextContentDeliveryId;
     this.nextContentDeliveryId = value >= 0x7ffffffe ? 1 : value + 1;
     return value;
+  }
+
+  /**
+   * 写一条 0x40 日程命令帧，严格按协议 v1 的偏移和小端序（与 BLELive 一致）：
+   *   0 frameType=0x40 | 1 version=0x01 | 2 target | 3 flags
+   *   4 requestId(u32 LE) | 8 startEpochSeconds(u32 LE)
+   *   12 durationMinutes(u16 LE) | 14 alarmMinutesBefore(u16 LE)
+   *   16 titleUtf8(1..120 bytes)
+   * 返回实际写入的 requestId；0 表示未连接、字段非法或写入失败。
+   */
+  async writeCalendarCommand(
+    command: BleCalendarCommand,
+    requestId: number = 0
+  ): Promise<number> {
+    const gatt: ble.GattClientDevice | null = this.gatt;
+    const characteristic: ble.BLECharacteristic | null = this.characteristic;
+    if (!this.connected || gatt === null || characteristic === null) return 0;
+
+    if (command.target !== 0 && command.target !== 1) return 0;
+    const request: number =
+      requestId > 0 ? Math.floor(requestId) >>> 0 : this.newCalendarRequestId();
+    // 0x31 ACK 按有符号 32 位重组，requestId 保持在正数范围内。
+    if (request <= 0 || request > 0x7FFFFFFE) return 0;
+
+    const start: number = Math.floor(command.startEpochSeconds);
+    if (!Number.isFinite(start) || start <= 0 || start > 0xFFFFFFFF) return 0;
+
+    const duration: number = Math.floor(command.durationMinutes);
+    if (!Number.isFinite(duration) || duration < 1 || duration > 1440) {
+      return 0;
+    }
+
+    const rawAlarm: number = Math.floor(command.alarmMinutesBefore);
+    let flags: number = 0;
+    let alarmField: number = 0xFFFF;
+    if (Number.isFinite(rawAlarm) && rawAlarm > 0) {
+      if (rawAlarm > 10080) return 0;
+      flags = 0x01;
+      alarmField = rawAlarm;
+    }
+
+    const title: string = this.sanitizeCalendarTitle(command.title);
+    if (title.length === 0) return 0;
+    const titleBytes: Uint8Array =
+      new util.TextEncoder('utf-8').encodeInto(title);
+    if (titleBytes.length < 1 || titleBytes.length > 120) return 0;
+
+    const frame: ArrayBuffer = new ArrayBuffer(16 + titleBytes.length);
+    const view: DataView = new DataView(frame);
+    view.setUint8(0, 0x40);
+    view.setUint8(1, 0x01);
+    view.setUint8(2, command.target);
+    view.setUint8(3, flags);
+    view.setUint32(4, request, true);
+    view.setUint32(8, start, true);
+    view.setUint16(12, duration, true);
+    view.setUint16(14, alarmField, true);
+    const bytes: Uint8Array = new Uint8Array(frame);
+    bytes.set(titleBytes, 16);
+
+    hilog.info(DOMAIN, TAG,
+      'calendar_frame_write_start request=%{public}d target=%{public}d ' +
+      'duration=%{public}d alarm=%{public}d title_bytes=%{public}d',
+      request, command.target, duration, alarmField, titleBytes.length);
+    const sent: boolean =
+      await this.writeRawCharacteristic(frame, 'calendar_command');
+    if (!sent) {
+      hilog.warn(DOMAIN, TAG,
+        'calendar_frame_write_failed request=%{public}d', request);
+      return 0;
+    }
+    return request;
+  }
+
+  /**
+   * 写 0x40 并等待 4 秒内的 0x31 ACK。
+   * requestId 默认用随机 31 位 ID；重发时可传入上次的 ID，
+   * iPhone 对同一 ID 只建一次日程并补发 ACK。
+   */
+  async writeCalendarCommandWithAck(
+    command: BleCalendarCommand,
+    requestId: number = 0
+  ): Promise<CalendarCommandAck> {
+    const id: number =
+      requestId > 0 ? Math.floor(requestId) >>> 0 : this.newCalendarRequestId();
+    const result: CalendarCommandAck = {
+      requestId: id,
+      written: false,
+      acknowledged: false
+    };
+    if (id <= 0 || id > 0x7FFFFFFE) {
+      result.requestId = 0;
+      return result;
+    }
+
+    // 先挂 ACK 监听再写：iPhone 的回执可能比 GATT 写入 Promise 更早到达。
+    const acknowledged: Promise<boolean> = new Promise<boolean>(
+      (resolve: (delivered: boolean) => void): void => {
+        const timer: number = setTimeout((): void => {
+          this.pendingContentAcks.delete(id);
+          hilog.warn(DOMAIN, TAG,
+            'calendar ack timeout request=%{public}d', id);
+          resolve(false);
+        }, CALENDAR_ACK_TIMEOUT_MS);
+        this.pendingContentAcks.set(id,
+          (delivered: boolean): void => {
+            clearTimeout(timer);
+            resolve(delivered);
+          });
+      }
+    );
+
+    const writtenId: number =
+      await this.writeCalendarCommand(command, id);
+    if (writtenId === 0) {
+      this.pendingContentAcks.delete(id);
+      return result;
+    }
+    result.written = true;
+    result.acknowledged = await acknowledged;
+    hilog.info(DOMAIN, TAG,
+      'calendar command request=%{public}d ack=%{public}s',
+      id, result.acknowledged ? 'true' : 'false');
+    return result;
+  }
+
+  /** 去掉 NUL / 控制字符，折叠空白，并按 UTF-8 字节安全截到 120 字节。 */
+  private sanitizeCalendarTitle(raw: string): string {
+    let cleaned: string = '';
+    for (let i = 0; i < raw.length; i += 1) {
+      const code: number = raw.charCodeAt(i);
+      if (code < 0x20) continue;
+      cleaned += raw.charAt(i);
+    }
+    cleaned = cleaned.replace(/\s+/g, ' ').trim();
+    if (cleaned.length === 0) return '';
+    return this.truncateUtf8(cleaned, 120);
+  }
+
+  private truncateUtf8(text: string, maxBytes: number): string {
+    let bytes: number = 0;
+    let out: string = '';
+    let i: number = 0;
+    while (i < text.length) {
+      const codePoint: number | undefined = text.codePointAt(i);
+      const code: number = codePoint !== undefined ? codePoint : 0;
+      const units: number = code > 0xFFFF ? 2 : 1;
+      let width: number = 1;
+      if (code > 0x7F && code <= 0x7FF) {
+        width = 2;
+      } else if (code > 0x7FF && code <= 0xFFFF) {
+        width = 3;
+      } else if (code > 0xFFFF) {
+        width = 4;
+      }
+      if (bytes + width > maxBytes) break;
+      out += text.substring(i, i + units);
+      bytes += width;
+      i += units;
+    }
+    return out;
+  }
+
+  /**
+   * 日程 requestId 必须跨 App 重启也不容易碰撞：iOS 用它做长期去重，
+   * 递增计数器重启后会从 1 重来，不能用于日程。
+   */
+  private newCalendarRequestId(): number {
+    return Math.floor(Math.random() * 0x7FFFFFFE) + 1;
   }
 
   private handleContentAck(bytes: Uint8Array): void {

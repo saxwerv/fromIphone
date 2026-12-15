@@ -35,6 +35,14 @@
     {
       "name": "perm_documents_reason",
       "value": "把华为手机的「文档」目录共享给 iPhone 文件 App 浏览"
+    },
+    {
+      "name": "calendar_permission_reason",
+      "value": "用于将 iPhone 同步过来的日程写入本机系统日历"
+    },
+    {
+      "name": "mic_permission_reason",
+      "value": "用于语音输入一句话日程，识别后由 AI 解析成日程"
     }
   ]
 }
