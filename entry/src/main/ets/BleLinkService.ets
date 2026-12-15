@@ -16,6 +16,7 @@ import {
   steadyAckTimedOut
 } from './BleLinkPolicy';
 import { BridgeChangeFeed } from './fs/BridgeChangeFeed';
+import { CalendarResultFeed } from './CalendarResultFeed';
 
 const DOMAIN: number = 0x0009;
 const TAG: string = 'XHBR-BLE-LINK';
@@ -966,6 +967,7 @@ export class BleLinkService {
         try {
           const json: string = util.TextDecoder.create('utf-8')
             .decodeToString(bytes.subarray(1));
+          CalendarResultFeed.shared().ingestControlFrame(json);
           BridgeChangeFeed.shared().ingestControlFrame(json);
           this.dispatchJsonContinuityEvent(bytes.subarray(1));
           hilog.info(DOMAIN, TAG,
