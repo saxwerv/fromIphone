@@ -88,6 +88,8 @@ const UPDATE_PATH = '/v1/calendar/event/update';
 const DELETE_PATH = '/v1/calendar/event/delete';
 const PING_PATH = '/v1/calendar/ping';
 const EVENTS_PATH = '/v1/calendar/events';
+// 与 iOS 侧的 token 一致；iPhone 18084 会校验 ?t=token，不带就 401 unauthorized。
+const CALENDAR_TOKEN = 'xhbr2026';
 
 /** 删除请求体：只需要 uid。 */
 interface DeleteRequest {
@@ -214,7 +216,8 @@ export class CalendarBridgeClient {
    */
   async fetchEvents(ip: string, fromISO: string, toISO: string): Promise<NearFieldReadResult> {
     const q = '?from=' + encodeURIComponent(fromISO) + '&to=' + encodeURIComponent(toISO);
-    const url = this.buildUrl(ip, EVENTS_PATH) + q;
+    // path 自带 query，buildUrl 会用 & 追加 t=token。
+    const url = this.buildUrl(ip, EVENTS_PATH + q);
     const request = http.createHttp();
     try {
       const response = await request.request(url, {
@@ -268,7 +271,9 @@ export class CalendarBridgeClient {
     if (!hasPort) {
       base = base.replace(/\/$/, '') + ':' + PORT;
     }
-    return base.replace(/\/$/, '') + path;
+    // iPhone 18084 会校验 ?t=token，不带就 401 unauthorized；统一拼上。
+    const sep = path.indexOf('?') >= 0 ? '&' : '?';
+    return base.replace(/\/$/, '') + path + sep + 't=' + CALENDAR_TOKEN;
   }
 
   private parseResult(code: number, bodyText: string): CalendarSendResult {
