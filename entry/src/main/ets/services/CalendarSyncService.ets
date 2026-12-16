@@ -94,6 +94,29 @@ export class CalendarSyncService {
     return await this.localSync.syncEvents(context, events);
   }
 
+  /**
+   * 全量对账：iPhone 把时间窗口内全部日程推过来，华为侧 upsert + 删除窗口内多余。
+   * 用于 iOS 日历变更自动同步（iPhone → 华为 单向）。
+   */
+  async reconcile(
+    context: common.UIAbilityContext,
+    events: NearFieldEvent[],
+    windowStartMs: number,
+    windowEndMs: number
+  ): Promise<SyncSummary> {
+    const granted: boolean = await this.ensurePermission(context);
+    if (!granted) {
+      return {
+        ok: false,
+        message: '日历读写权限未授予',
+        added: 0, updated: 0, skipped: 0, failed: 0, deleted: 0
+      };
+    }
+    return await this.localSync.reconcileEvents(
+      context, events, windowStartMs, windowEndMs
+    );
+  }
+
   /** 一步到位：拉取 iPhone 日程 → 写回华为日历。返回两步结果。 */
   async syncToLocal(
     context: common.UIAbilityContext,
@@ -108,7 +131,8 @@ export class CalendarSyncService {
       added: 0,
       updated: 0,
       skipped: 0,
-      failed: 0
+      failed: 0,
+      deleted: 0
     };
     if (!read.ok) {
       const failed: SyncToLocalResult = { read: read, sync: null };

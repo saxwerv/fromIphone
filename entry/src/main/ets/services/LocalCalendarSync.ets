@@ -27,6 +27,8 @@ export interface SyncSummary {
   updated: number;
   skipped: number;
   failed: number;
+  /** 全量对账时删除的本地日程条数（增量写入恒为 0）。 */
+  deleted: number;
 }
 
 /** 埋在 description 里的幂等标记前缀。 */
@@ -157,7 +159,8 @@ export class LocalCalendarSync {
    */
   async syncEvents(context: common.UIAbilityContext, events: NearFieldEvent[]): Promise<SyncSummary> {
     const summary: SyncSummary = {
-      ok: false, message: '', added: 0, updated: 0, skipped: 0, failed: 0
+      ok: false, message: '', added: 0, updated: 0, skipped: 0, failed: 0,
+      deleted: 0
     };
     // 1. 取系统默认日历实例
     let calendar: calendarManager.Calendar;
@@ -224,6 +227,120 @@ export class LocalCalendarSync {
     } catch (e) {
       summary.ok = false;
       summary.message = '同步失败：' + this.errText(e);
+      return summary;
+    }
+  }
+
+  /**
+   * 全量对账：把 iPhone 推来的一整段时间窗口日程写回本机，并删除窗口内
+   * 「本机有、推送里没有、且带 [xhbid:] 同步标记」的日程。
+   *
+   * 安全边界（避免误删用户本机的其它日程）：
+   * - 只删 startTime 落在 [windowStartMs, windowEndMs] 内的事件；
+   * - 只删 description 带 [xhbid:...] 标记的事件（即本同步器写进去的）；
+   * - 用户手动在本机建的、没有标记的日程一律不动。
+   *
+   * 标记取自 description；对账时以 uid 为准。新增/更新时间仍由 buildEvent 处理。
+   */
+  async reconcileEvents(
+    context: common.UIAbilityContext,
+    events: NearFieldEvent[],
+    windowStartMs: number,
+    windowEndMs: number
+  ): Promise<SyncSummary> {
+    const summary: SyncSummary = {
+      ok: false, message: '', added: 0, updated: 0, skipped: 0, failed: 0,
+      deleted: 0
+    };
+    let calendar: calendarManager.Calendar;
+    try {
+      calendar = await this.ensureCalendar(context);
+    } catch (e) {
+      summary.message = '获取日历实例失败：' + this.errText(e);
+      return summary;
+    }
+
+    let existing: calendarManager.Event[] = [];
+    try {
+      existing = await calendar.getEvents();
+    } catch (e) {
+      summary.message = '查询本机日历失败：' + this.errText(e);
+      return summary;
+    }
+
+    try {
+      // 推送里的 uid 集合（缺省键与 buildEvent/索引保持一致）
+      const incoming = new Set<string>();
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        incoming.add(ev.uid ? ev.uid : ev.title + '|' + ev.start);
+      }
+
+      // 建索引：uid -> 本地 event id
+      const index = new Map<string, number>();
+      for (let i = 0; i < existing.length; i++) {
+        const e = existing[i];
+        const uid = this.extractUid(e.description ? e.description : '');
+        if (uid.length > 0 && e.id !== undefined) {
+          index.set(uid, e.id);
+        }
+      }
+
+      // 1) upsert 推送来的日程（与 syncEvents 相同的幂等逻辑）
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        const uid = ev.uid ? ev.uid : ev.title + '|' + ev.start;
+        const localId = index.get(uid);
+        const event = this.buildEvent(ev, localId);
+        if (!event) {
+          summary.skipped++;
+          continue;
+        }
+        try {
+          if (localId !== undefined) {
+            await calendar.updateEvent(event);
+            summary.updated++;
+          } else {
+            const newId: number = await calendar.addEvent(event);
+            index.set(uid, newId);
+            summary.added++;
+          }
+        } catch (e) {
+          summary.failed++;
+        }
+      }
+
+      // 2) 删除窗口内「本机同步日程但推送里没有」的事件
+      const toDelete: number[] = [];
+      for (let i = 0; i < existing.length; i++) {
+        const e = existing[i];
+        const desc = e.description ? e.description : '';
+        const uid = this.extractUid(desc);
+        if (uid.length === 0 || e.id === undefined) continue;
+        if (incoming.has(uid)) continue;
+        const start = e.startTime;
+        if (start === undefined || start < windowStartMs || start > windowEndMs) {
+          continue;
+        }
+        toDelete.push(e.id);
+      }
+      if (toDelete.length > 0) {
+        try {
+          await calendar.deleteEvents(toDelete);
+          summary.deleted = toDelete.length;
+        } catch (e) {
+          // 删除失败单独计入 failed，不回滚已完成的 upsert
+          summary.failed += toDelete.length;
+        }
+      }
+
+      summary.ok = summary.failed === 0;
+      summary.message = '新增 ' + summary.added + ' / 更新 ' + summary.updated +
+        ' / 删除 ' + summary.deleted + ' / 跳过 ' + summary.skipped +
+        ' / 失败 ' + summary.failed;
+      return summary;
+    } catch (e) {
+      summary.message = '对账失败：' + this.errText(e);
       return summary;
     }
   }

@@ -1548,6 +1548,7 @@ export class BleLinkService {
       port: 18081,
       clipboardPort: 18082,
       filesPort: 18085,
+      calendarPort: 18086,
       token: 'xhbr2026',
       deviceId: 'huawei-demo',
       updatedAt: Date.now()
@@ -1566,7 +1567,7 @@ export class BleLinkService {
     try {
       await gatt.writeCharacteristicValue(value, ble.GattWriteType.WRITE);
       hilog.info(DOMAIN, TAG,
-        'huawei endpoint published ip=%{public}s continuity=18081 clipboard=18082 files=18085',
+        'huawei endpoint published ip=%{public}s continuity=18081 clipboard=18082 files=18085 calendar=18086',
         publishedIP);
       return true;
     } catch (error) {

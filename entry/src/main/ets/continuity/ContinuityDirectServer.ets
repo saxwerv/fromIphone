@@ -5,6 +5,9 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { buffer } from '@kit.ArkTS';
 import { BleLinkService } from '../BleLinkService';
 import { ContinuityNotifier } from './ContinuityNotifier';
+import { NearFieldEvent } from '../services/CalendarBridgeClient';
+import { SyncSummary } from '../services/LocalCalendarSync';
+import { CalendarSyncService } from '../services/CalendarSyncService';
 
 const DOMAIN: number = 0x0007;
 const CONTINUITY_TAG: string = 'XHBR-CONTINUITY-DIRECT';
@@ -731,5 +734,191 @@ export class ClipboardDirectServer {
   private markInbound(ok: boolean): void {
     this.lastInboundAt = Date.now();
     this.lastInboundOk = ok;
+  }
+}
+
+/**
+ * 华为侧「iPhone 日历变更自动同步」入站接收端。
+ *
+ * iPhone 在主 App 内监听 EKEventStoreChanged，把时间窗口内的全部日程
+ * POST 到本监听端，本端做全量对账（upsert + 删除窗口内多余）写回系统日历。
+ * 与接续(18081)/剪贴板(18082)共用同一套 DirectHttpListener 与 token 校验。
+ */
+export const CALENDAR_PORT: number = 18086;
+const CALENDAR_TAG: string = 'XHBR-CAL-PUSH';
+
+export class CalendarInboundServer {
+  private static instance: CalendarInboundServer = new CalendarInboundServer();
+
+  static get shared(): CalendarInboundServer {
+    return CalendarInboundServer.instance;
+  }
+
+  readonly port: number = CALENDAR_PORT;
+  status: string = '未开启';
+  lastError: string = '';
+  lastSyncAt: number = 0;
+  lastSyncMessage: string = '';
+  appliedCount: number = 0;
+
+  private context: common.UIAbilityContext | null = null;
+  private listener: DirectHttpListener;
+
+  private constructor() {
+    this.listener = new DirectHttpListener(
+      CALENDAR_PORT,
+      CALENDAR_TAG,
+      MAX_JSON_BODY,
+      (method: string, target: string, head: ParsedHead,
+        body: string): Promise<ContinuityPushReply> =>
+        this.handleRequest(method, target, head, body)
+    );
+  }
+
+  get running(): boolean {
+    return this.listener.running;
+  }
+
+  async start(context: common.UIAbilityContext): Promise<boolean> {
+    this.context = context;
+    const started: boolean = await this.listener.start();
+    if (started) {
+      this.status = '正在等待 iPhone 日历变更推送 · 18086';
+      this.lastError = '';
+    } else {
+      this.status = '日历同步监听启动失败';
+      this.lastError = this.listener.lastError;
+    }
+    return started;
+  }
+
+  async stop(): Promise<void> {
+    await this.listener.stop();
+    this.context = null;
+    this.status = '已停止';
+  }
+
+  private async handleRequest(
+    method: string,
+    target: string,
+    head: ParsedHead,
+    body: string
+  ): Promise<ContinuityPushReply> {
+    const path: string = pathOf(target);
+    if (path !== '/v1/calendar/sync') {
+      return {
+        status: 404,
+        body: JSON.stringify({ ok: false, error: 'not_found' })
+      };
+    }
+    if (!authorized(head, target)) {
+      return {
+        status: 401,
+        body: JSON.stringify({ ok: false, error: 'invalid_token' })
+      };
+    }
+    if (method !== 'POST') {
+      return {
+        status: 405,
+        body: JSON.stringify({ ok: false, error: 'method_not_allowed' })
+      };
+    }
+    const ctx: common.UIAbilityContext | null = this.context;
+    if (ctx === null) {
+      return {
+        status: 503,
+        body: JSON.stringify({ ok: false, error: 'calendar_not_ready' })
+      };
+    }
+    try {
+      const parsed = JSON.parse(body) as Record<string, Object>;
+      const windowStart: number = this.numberOf(parsed['windowStart']);
+      const windowEnd: number = this.numberOf(parsed['windowEnd']);
+      const rawEvents: Object[] = parsed['events'] as Object[];
+      if (!Number.isFinite(windowStart) || !Number.isFinite(windowEnd) ||
+        windowEnd < windowStart || !(rawEvents instanceof Array)) {
+        return {
+          status: 400,
+          body: JSON.stringify({ ok: false, error: 'invalid_payload' })
+        };
+      }
+      const events: NearFieldEvent[] = [];
+      for (let i = 0; i < rawEvents.length; i++) {
+        const raw = rawEvents[i] as Record<string, Object>;
+        const start: string = this.textOf(raw['start']);
+        const end: string = this.textOf(raw['end']);
+        const title: string = this.textOf(raw['title']);
+        if (start.length === 0 || end.length === 0 || title.length === 0) {
+          continue;
+        }
+        events.push({
+          uid: this.textOf(raw['uid']),
+          title: title,
+          start: start,
+          end: end,
+          location: this.textOf(raw['location']),
+          notes: this.textOf(raw['notes']),
+          calendar: this.textOf(raw['calendar']),
+          reminderMinutes: this.numberOf(raw['reminderMinutes']),
+          recurrence: this.textOf(raw['recurrence'])
+        });
+      }
+      const summary: SyncSummary = await CalendarSyncService.shared.reconcile(
+        ctx, events, windowStart, windowEnd
+      );
+      this.lastSyncAt = Date.now();
+      this.lastSyncMessage = summary.message;
+      this.appliedCount += summary.added + summary.updated + summary.deleted;
+      if (!summary.ok) {
+        this.lastError = summary.message;
+        return {
+          status: 503,
+          body: JSON.stringify({
+            ok: false,
+            error: 'reconcile_failed',
+            message: summary.message
+          })
+        };
+      }
+      this.lastError = '';
+      hilog.info(DOMAIN, CALENDAR_TAG,
+        'calendar reconcile ok +%{public}d ~%{public}d -%{public}d',
+        summary.added, summary.updated, summary.deleted);
+      return {
+        status: 200,
+        body: JSON.stringify({
+          ok: true,
+          added: summary.added,
+          updated: summary.updated,
+          deleted: summary.deleted,
+          skipped: summary.skipped,
+          message: summary.message
+        })
+      };
+    } catch (error) {
+      this.lastError = (error as Error).message;
+      this.lastSyncMessage = this.lastError;
+      hilog.warn(DOMAIN, CALENDAR_TAG, 'calendar reconcile error %{public}s',
+        this.lastError);
+      return {
+        status: 503,
+        body: JSON.stringify({
+          ok: false,
+          error: 'reconcile_error',
+          message: this.lastError
+        })
+      };
+    }
+  }
+
+  private textOf(value: Object | undefined): string {
+    if (value === undefined || value === null) return '';
+    return `${value}`;
+  }
+
+  private numberOf(value: Object | undefined): number {
+    if (value === undefined || value === null) return 0;
+    const n: number = Number(value);
+    return Number.isFinite(n) ? n : 0;
   }
 }

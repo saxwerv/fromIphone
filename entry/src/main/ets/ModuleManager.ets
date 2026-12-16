@@ -4,7 +4,10 @@ import { BleLinkService, BleStateListener } from './BleLinkService';
 import { ContinuityService } from './ContinuityService';
 import { HuaweiContinuityStore } from './continuity/HuaweiContinuityStore';
 import { ShareRelayService } from './continuity/ShareRelayService';
-import { ClipboardDirectServer } from './continuity/ContinuityDirectServer';
+import {
+  ClipboardDirectServer,
+  CalendarInboundServer
+} from './continuity/ContinuityDirectServer';
 import { ClipboardSyncService } from './ClipboardSyncService';
 import { AgentCommandService } from './AgentCommandService';
 import { Stage0BleProbe } from './Stage0BleProbe';
@@ -119,7 +122,19 @@ export class ModuleManager {
     this.active = FeatureId.NONE;
     BleLinkService.shared.addStateListener(this.bleStateListener);
     await ShareRelayService.shared.start();
+    // iPhone 日历变更推送监听（18086）常驻，与功能互斥状态机无关。
+    await this.ensureCalendarInbound(context);
     hilog.info(DOMAIN, TAG, 'initialized, manual bluetooth connection only');
+  }
+
+  /** 确保 iPhone→华为 日历自动同步的入站监听在运行。 */
+  private async ensureCalendarInbound(context: common.UIAbilityContext): Promise<void> {
+    if (CalendarInboundServer.shared.running) return;
+    const started: boolean = await CalendarInboundServer.shared.start(context);
+    if (!started) {
+      hilog.warn(DOMAIN, TAG, 'calendar inbound start failed %{public}s',
+        CalendarInboundServer.shared.lastError);
+    }
   }
 
   isBleReady(): boolean {
@@ -263,6 +278,7 @@ export class ModuleManager {
 
   async onForeground(context: common.UIAbilityContext): Promise<void> {
     this.context = context;
+    await this.ensureCalendarInbound(context);
     if (BleLinkService.shared.isConnected()) {
       await BleLinkService.shared.refreshNetworkEndpoint();
     }
