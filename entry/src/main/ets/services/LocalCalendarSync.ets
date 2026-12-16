@@ -1,7 +1,11 @@
 import { calendarManager } from '@kit.CalendarKit';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { NearFieldEvent } from './CalendarBridgeClient';
+
+const DOMAIN: number = 0x0008;
+const TAG: string = 'XHBR-CAL-SYNC';
 
 /**
  * 把 iPhone（近场拉取）的日程同步进华为本机系统日历。
@@ -70,7 +74,15 @@ export class LocalCalendarSync {
     }
   }
 
-  /** 获取系统默认日历实例（懒加载）。 */
+  /** 专用日历本：系统日历里显示为「来自 iPhone」，同步日程都写进这个本。 */
+  private static readonly SOURCE_CALENDAR_NAME = 'xhbr_iphone';
+  private static readonly SOURCE_CALENDAR_DISPLAY = '来自 iPhone';
+
+  /**
+   * 获取「来自 iPhone」专用日历本（懒加载）。
+   * 先用 getAccount().displayName 找已存在的本，找不到再 createCalendar 新建。
+   * 这样日历卡片上的来源名由本代码显式指定，不受应用 label / 覆盖安装影响。
+   */
   private async ensureCalendar(context: common.UIAbilityContext): Promise<calendarManager.Calendar> {
     if (this.calendar) {
       return this.calendar;
@@ -78,7 +90,37 @@ export class LocalCalendarSync {
     if (!this.manager) {
       this.manager = calendarManager.getCalendarManager(context);
     }
-    // 无参 getCalendar 返回默认日历
+
+    // 1) 遍历已有日历本，按 displayName 找专用本
+    try {
+      const all: calendarManager.Calendar[] = await this.manager.getAllCalendars();
+      for (let i = 0; i < all.length; i++) {
+        const account = all[i].getAccount();
+        if (account && account.displayName === LocalCalendarSync.SOURCE_CALENDAR_DISPLAY) {
+          this.calendar = all[i];
+          hilog.info(DOMAIN, TAG, 'reuse source calendar: %{public}s', account.displayName);
+          return this.calendar;
+        }
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'getAllCalendars failed: %{public}s', this.errText(e));
+    }
+
+    // 2) 没找到则创建专用本
+    try {
+      const account: calendarManager.CalendarAccount = {
+        name: LocalCalendarSync.SOURCE_CALENDAR_NAME,
+        type: calendarManager.CalendarType.LOCAL,
+        displayName: LocalCalendarSync.SOURCE_CALENDAR_DISPLAY
+      };
+      this.calendar = await this.manager.createCalendar(account);
+      hilog.info(DOMAIN, TAG, 'created source calendar: %{public}s', LocalCalendarSync.SOURCE_CALENDAR_DISPLAY);
+      return this.calendar;
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'createCalendar failed, fallback default: %{public}s', this.errText(e));
+    }
+
+    // 3) 兜底：创建失败仍回退默认日历，保证同步不中断
     this.calendar = await this.manager.getCalendar();
     return this.calendar;
   }
