@@ -35,6 +35,17 @@ export interface FreeSlot {
   note: string;
 }
 
+/** 当日日程清单中的一条。 */
+export interface AgendaItem {
+  /** HH:mm */
+  start: string;
+  /** HH:mm */
+  end: string;
+  title: string;
+  /** 来源：iPhone / 华为 */
+  source: string;
+}
+
 /** 最终分析结果。 */
 export interface FreeTimeResult {
   ok: boolean;
@@ -47,6 +58,8 @@ export interface FreeTimeResult {
   busyCount: number;
   iphoneCount: number;
   huaweiCount: number;
+  /** 当日全部日程（按开始时间排序，含来源标记）。 */
+  agenda: AgendaItem[];
 }
 
 interface ChatMessage {
@@ -144,8 +157,11 @@ export class FreeTimeAnalyzer {
     iphone: NearFieldEvent[], huawei: NearFieldEvent[]): Promise<FreeTimeResult> {
     const fail: FreeTimeResult = {
       ok: false, message: '', date: date, dateRaw: dateRaw, topic: topic,
-      summary: '', slots: [], busyCount: 0, iphoneCount: iphone.length, huaweiCount: huawei.length
+      summary: '', slots: [], busyCount: 0, iphoneCount: iphone.length,
+      huaweiCount: huawei.length, agenda: []
     };
+    // 当日日程清单先组装好：即使后续模型调用失败，也能把「拉到了哪些日程」显示出来。
+    fail.agenda = this.buildAgenda(iphone, huawei, date);
     if (!this.apiKey.trim()) {
       fail.message = '请先填写 DeepSeek API Key';
       return fail;
@@ -205,6 +221,31 @@ export class FreeTimeAnalyzer {
       lines.push(line);
     }
     return lines.join('\n');
+  }
+
+  /** 把两端日程合成"当天日程清单"：过滤出目标日、按开始时间排序、带来源。 */
+  private buildAgenda(iphone: NearFieldEvent[], huawei: NearFieldEvent[], date: string): AgendaItem[] {
+    const out: AgendaItem[] = [];
+    this.appendAgenda(out, iphone, date, 'iPhone');
+    this.appendAgenda(out, huawei, date, '华为');
+    out.sort((a: AgendaItem, b: AgendaItem): number => a.start.localeCompare(b.start));
+    return out;
+  }
+
+  private appendAgenda(out: AgendaItem[], events: NearFieldEvent[], date: string, source: string): void {
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const startMs = new Date(ev.start).getTime();
+      const endMs = new Date(ev.end).getTime();
+      if (isNaN(startMs) || isNaN(endMs)) { continue; }
+      if (this.formatDate(new Date(startMs)) !== date) { continue; }
+      out.push({
+        start: this.hhmm(new Date(startMs)),
+        end: this.hhmm(new Date(endMs)),
+        title: ev.title ? ev.title : '（无标题）',
+        source: source
+      });
+    }
   }
 
   private parseSlots(value: Object | undefined): FreeSlot[] {

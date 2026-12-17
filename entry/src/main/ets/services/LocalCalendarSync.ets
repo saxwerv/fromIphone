@@ -417,10 +417,22 @@ export class LocalCalendarSync {
     }
     for (let b = 0; b < books.length; b++) {
       let events: calendarManager.Event[] = [];
+      // 优先按时间范围查询：重复日程（如周期性 WeLink 会议）会在窗口内展开成实例，
+      // 全量 getEvents() 往往只返回重复规则的首次事件，导致今天的会议被漏掉。
+      let rangedOk = false;
       try {
-        events = await books[b].getEvents();
+        const filter = calendarManager.EventFilter.filterByTime(fromMs, toMs);
+        events = await books[b].getEvents(filter);
+        rangedOk = true;
       } catch (e) {
-        continue;
+        hilog.warn(DOMAIN, TAG, 'read: ranged getEvents failed, fallback all: %{public}s', this.errText(e));
+      }
+      if (!rangedOk) {
+        try {
+          events = await books[b].getEvents();
+        } catch (e) {
+          continue;
+        }
       }
       for (let i = 0; i < events.length; i++) {
         const e = events[i];

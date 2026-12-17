@@ -27,7 +27,8 @@ import {
   FreeTimeAnalyzer,
   DateResolution,
   FreeTimeResult,
-  FreeSlot
+  FreeSlot,
+  AgendaItem
 } from '../services/FreeTimeAnalyzer';
 import {
   FEATURE_AMBER,
@@ -710,6 +711,36 @@ struct SchedulePage {
   }
 
   /** 一段空闲时段的展示条。 */
+  /** 当日日程清单中的一行：时间 + 标题 + 来源标签。 */
+  @Builder
+  agendaRow(item: AgendaItem) {
+    Row({ space: 10 }) {
+      Text(item.start + '\n' + item.end)
+        .fontSize(11)
+        .fontColor(FEATURE_SECONDARY)
+        .textAlign(TextAlign.Center)
+        .lineHeight(14)
+        .width(42)
+      Column({ space: 2 }) {
+        Text(item.title)
+          .fontSize(13)
+          .fontColor(FEATURE_INK)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        Text(item.source === 'iPhone' ? '来自 iPhone' : '华为本机')
+          .fontSize(10)
+          .fontColor(item.source === 'iPhone' ? FEATURE_BLUE : FEATURE_GREEN)
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+    .backgroundColor('#F7F9FC')
+    .borderRadius(10)
+  }
+
   @Builder
   freeSlotRow(slot: FreeSlot) {
     Row({ space: 10 }) {
@@ -837,6 +868,23 @@ struct SchedulePage {
           .fontSize(13)
           .fontColor(FEATURE_INK)
           .lineHeight(19)
+          .width('100%')
+      }
+
+      // 当日日程清单（两端合并，逐条标来源）
+      Text('当天日程（' + result.agenda.length + ' 项）')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(FEATURE_SECONDARY)
+        .width('100%')
+      if (result.agenda.length > 0) {
+        ForEach(result.agenda, (item: AgendaItem, idx: number) => {
+          this.agendaRow(item)
+        }, (item: AgendaItem, idx: number) => idx + '_' + item.start + '_' + item.title)
+      } else {
+        Text('这一天两端都没有日程。')
+          .fontSize(12)
+          .fontColor(FEATURE_SECONDARY)
           .width('100%')
       }
 
