@@ -92,6 +92,8 @@ struct SchedulePage {
   @State listening: boolean = false;
   @State asrDebug: string = '';
   @State voiceText: string = '';
+  /** 当前语音识别的归属：schedule=AI建日程区，free=空闲分析问题输入。 */
+  private voiceTarget: string = 'schedule';
   private asr: AsrManager = new AsrManager();
   private parser: VoiceScheduleParser = new VoiceScheduleParser('');
 
@@ -110,15 +112,26 @@ struct SchedulePage {
     this.previewDate = this.todayText();
     this.refresh();
     this.timer = setInterval(() => this.refresh(), 500);
-    // 语音识别回调：文字回填输入框，状态/诊断显示在 AI 区
+    // 语音识别回调：按当前用途分流到建日程输入框或空闲分析输入框
     this.asr.onText = (text: string, isLast: boolean): void => {
-      this.voiceText = text;
-      if (isLast) {
-        this.aiStatus = '识别完成，可点「AI 解析并写入」';
+      if (this.voiceTarget === 'free') {
+        this.analyzeQuestion = text;
+        if (isLast) {
+          this.analyzeStatus = '✓ 已填入问题，点右侧「发送」查询';
+        }
+      } else {
+        this.voiceText = text;
+        if (isLast) {
+          this.aiStatus = '识别完成，可点「AI 解析并写入」';
+        }
       }
     };
     this.asr.onStatus = (text: string): void => {
-      this.aiStatus = text;
+      if (this.voiceTarget === 'free') {
+        this.analyzeStatus = text;
+      } else {
+        this.aiStatus = text;
+      }
       this.listening = this.asr.isListening();
     };
     this.asr.onDebug = (text: string): void => {
@@ -161,12 +174,14 @@ struct SchedulePage {
     this.aiStatus = '✓ API Key 已保存到本机';
   }
 
-  /** 开始 / 停止语音识别。 */
-  private async onToggleListen(): Promise<void> {
+  /** 开始 / 停止语音识别。target：schedule=建日程区，free=空闲分析问题输入。 */
+  private async onToggleListen(target: string): Promise<void> {
     if (this.asr.isListening()) {
       this.asr.stop();
       return;
     }
+    // 停止时保持原归属（结果回调还要用当前 target），只在开始新识别时切换。
+    this.voiceTarget = target;
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const granted: boolean = await this.asr.requestPermission(ctx);
     if (!granted) {
@@ -751,36 +766,34 @@ struct SchedulePage {
         .lineHeight(17)
         .width('100%')
 
-      TextInput({
-        placeholder: '例如：看看我今天的日程 / 我明天什么时候有空',
-        text: $$this.analyzeQuestion
-      })
-        .width('100%')
-        .height(46)
-        .fontSize(13)
-        .backgroundColor('#EEF3F8')
-        .borderRadius(12)
-        .padding({ left: 12, right: 12 })
+      // 输入栏 + 右侧白色透明发送按钮（同一行）
+      Row({ space: 8 }) {
+        TextInput({
+          placeholder: '例如：看看我今天的日程 / 我明天什么时候有空',
+          text: $$this.analyzeQuestion
+        })
+          .layoutWeight(1)
+          .height(46)
+          .fontSize(13)
+          .backgroundColor('#EEF3F8')
+          .borderRadius(12)
+          .padding({ left: 12, right: 12 })
 
-      // 白色主按钮
-      Button() {
-        Row({ space: 8 }) {
-          Text('➤').fontSize(16)
-          Text(this.analyzeBusy ? '发送中…' : '发送')
-            .fontSize(15)
+        Button() {
+          Text(this.analyzeBusy ? '···' : '➤ 发送')
+            .fontSize(14)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#1F3A5F')
+            .fontColor(FEATURE_BLUE)
         }
-        .justifyContent(FlexAlign.Center)
+          .height(46)
+          .padding({ left: 16, right: 16 })
+          .backgroundColor(Color.White)
+          .borderRadius(12)
+          .border({ width: 1.5, color: FEATURE_BLUE })
+          .enabled(!this.analyzeBusy)
+          .onClick(() => { this.onAnalyzeFreeTime(); })
       }
       .width('100%')
-      .height(48)
-      .backgroundColor(Color.White)
-      .borderRadius(24)
-      .border({ width: 1.5, color: FEATURE_BLUE })
-      .shadow({ radius: 10, color: '#1A3A6F22', offsetY: 3 })
-      .enabled(!this.analyzeBusy)
-      .onClick(() => { this.onAnalyzeFreeTime(); })
 
       if (this.analyzeStatus.length > 0) {
         Text(this.analyzeStatus)
@@ -976,7 +989,7 @@ struct SchedulePage {
               .borderRadius(20)
               .enabled(!this.aiBusy)
               .onClick(() => {
-                this.onToggleListen();
+                this.onToggleListen('schedule');
               })
 
             TextInput({
@@ -1363,6 +1376,33 @@ struct SchedulePage {
 
           // —— 空闲时间分析（白色按钮）——
           this.buildFreeTimeCard()
+
+          // —— 页面最下方的语音输入入口（居中白色按钮，服务空闲分析问题）——
+          Row() {
+            Button() {
+              Row({ space: 8 }) {
+                Text(this.listening && this.voiceTarget === 'free' ? '■' : '🎤')
+                  .fontSize(17)
+                Text(this.listening && this.voiceTarget === 'free'
+                  ? '正在聆听，点此结束'
+                  : '语音输入问题')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#1F3A5F')
+              }
+              .justifyContent(FlexAlign.Center)
+            }
+            .height(46)
+            .padding({ left: 22, right: 22 })
+            .backgroundColor(Color.White)
+            .borderRadius(23)
+            .border({ width: 1.5, color: this.listening && this.voiceTarget === 'free' ? FEATURE_RED : FEATURE_BLUE })
+            .shadow({ radius: 10, color: '#1A3A6F22', offsetY: 3 })
+            .onClick(() => { this.onToggleListen('free'); })
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
+          .margin({ top: 16, bottom: 8 })
         }
         .width('100%')
         .padding({ left: 20, right: 20, bottom: 28 })
