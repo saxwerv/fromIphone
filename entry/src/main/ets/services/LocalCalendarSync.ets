@@ -2,7 +2,7 @@ import { calendarManager } from '@kit.CalendarKit';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { NearFieldEvent } from './CalendarBridgeClient';
+import { NearFieldEvent, CalendarBridgeClient } from './CalendarBridgeClient';
 
 const DOMAIN: number = 0x0008;
 const TAG: string = 'XHBR-CAL-SYNC';
@@ -385,5 +385,70 @@ export class LocalCalendarSync {
       summary.message = '对账失败：' + this.errText(e);
       return summary;
     }
+  }
+
+  /**
+   * 读取本机系统日历在指定时间窗内的日程（含所有日历本：默认本 + 专用本 + 用户自建本）。
+   * 用于「空闲时间分析」：把华为侧日程与 iPhone 日程合并交给模型。
+   * @param fromMs 窗口起始（毫秒时间戳，含）
+   * @param toMs   窗口结束（毫秒时间戳，含）
+   */
+  async readEventsInWindow(context: common.UIAbilityContext,
+                           fromMs: number, toMs: number): Promise<NearFieldEvent[]> {
+    const out: NearFieldEvent[] = [];
+    let manager: calendarManager.CalendarManager;
+    try {
+      manager = calendarManager.getCalendarManager(context);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'read: getCalendarManager failed: %{public}s', this.errText(e));
+      return out;
+    }
+    let books: calendarManager.Calendar[] = [];
+    try {
+      books = await manager.getAllCalendars();
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'read: getAllCalendars failed, try default: %{public}s', this.errText(e));
+      try {
+        books = [await manager.getCalendar()];
+      } catch (e2) {
+        hilog.warn(DOMAIN, TAG, 'read: getCalendar failed: %{public}s', this.errText(e2));
+        return out;
+      }
+    }
+    for (let b = 0; b < books.length; b++) {
+      let events: calendarManager.Event[] = [];
+      try {
+        events = await books[b].getEvents();
+      } catch (e) {
+        continue;
+      }
+      for (let i = 0; i < events.length; i++) {
+        const e = events[i];
+        const start = e.startTime;
+        const end = e.endTime;
+        if (start === undefined || end === undefined) { continue; }
+        // 只取与窗口有交集的事件
+        if (end < fromMs || start > toMs) { continue; }
+        const desc = e.description ? e.description : '';
+        const uid = this.extractUid(desc);
+        // 去掉末尾的 [xhbid:...] 标记，还原纯备注
+        const tagIdx = desc.lastIndexOf(TAG_PREFIX);
+        const notes = tagIdx >= 0 ? desc.slice(0, tagIdx).trim() : desc;
+        const ev: NearFieldEvent = {
+          uid: uid.length > 0 ? uid : 'local-' + (e.id !== undefined ? e.id : start) + '-' + (e.title ? e.title : ''),
+          title: e.title ? e.title : '（无标题）',
+          start: CalendarBridgeClient.toISOStringLocal(new Date(start)),
+          end: CalendarBridgeClient.toISOStringLocal(new Date(end)),
+          location: e.location && e.location.location ? e.location.location : '',
+          notes: notes,
+          calendar: '',
+          reminderMinutes: 0,
+          recurrence: ''
+        };
+        out.push(ev);
+      }
+    }
+    hilog.info(DOMAIN, TAG, 'read %{public}d events in window', out.length);
+    return out;
   }
 }

@@ -22,6 +22,13 @@ import {
   ScheduleDraft,
   ParseResult
 } from '../services/VoiceScheduleParser';
+import { LocalCalendarSync } from '../services/LocalCalendarSync';
+import {
+  FreeTimeAnalyzer,
+  DateResolution,
+  FreeTimeResult,
+  FreeSlot
+} from '../services/FreeTimeAnalyzer';
 import {
   FEATURE_AMBER,
   FEATURE_BG,
@@ -87,6 +94,14 @@ struct SchedulePage {
   @State voiceText: string = '';
   private asr: AsrManager = new AsrManager();
   private parser: VoiceScheduleParser = new VoiceScheduleParser('');
+
+  // —— 空闲时间分析（白色按钮）——
+  @State analyzeQuestion: string = '';
+  @State analyzeBusy: boolean = false;
+  @State analyzeStatus: string = '';
+  @State analyzeResult: FreeTimeResult | null = null;
+  private analyzer: FreeTimeAnalyzer = new FreeTimeAnalyzer('');
+  private localSync: LocalCalendarSync = new LocalCalendarSync();
 
   private timer: number = -1;
 
@@ -184,6 +199,92 @@ struct SchedulePage {
     const draft: ScheduleDraft = res.draft as ScheduleDraft;
     this.fillPreviewFromDraft(draft);
     this.aiStatus = '✓ 已解析并填入上方「解析预览」，可修改后点「发送日程」';
+  }
+
+  /**
+   * 空闲时间分析：解析问题日期 → 拉 iPhone(18084) + 华为本机日程 → DeepSeek 分析 09:00-21:00 空档。
+   * 示例问题：“看看我明天什么时间段有时间”。
+   */
+  private async onAnalyzeFreeTime(): Promise<void> {
+    if (this.analyzeBusy) return;
+    if (!this.apiKey.trim()) {
+      this.analyzeStatus = '✗ 请先在上方填入并保存 DeepSeek API Key';
+      return;
+    }
+    const question = this.analyzeQuestion.trim();
+    if (question.length === 0) {
+      this.analyzeStatus = '✗ 请输入想问的问题，例如“看看我明天什么时间段有时间”';
+      return;
+    }
+    this.analyzeBusy = true;
+    this.analyzeResult = null;
+    this.analyzer.setApiKey(this.apiKey);
+    try {
+      // 1) 解析目标日期
+      this.analyzeStatus = '① 正在理解你说的日期…';
+      const res: DateResolution = await this.analyzer.resolveDate(question, this.todayText());
+      if (!res.ok) {
+        this.analyzeStatus = '✗ ' + res.message;
+        return;
+      }
+
+      // 2) 目标日 00:00:00 ~ 23:59:59 窗口（ISO 字符串 + 毫秒）
+      const win = this.dayWindow(res.date);
+      const iphone: NearFieldEvent[] = [];
+      const huawei: NearFieldEvent[] = [];
+
+      // 3a) iPhone 日程：走现有 18084 拉取（拿不到 IP 就跳过，不阻断）
+      this.analyzeStatus = '② 正在拉取 iPhone 日程…';
+      try {
+        const ip = await this.resolveIp();
+        if (ip.length > 0) {
+          const fetched = await CalendarSyncService.shared.fetch(ip, win[0], win[1]);
+          if (fetched.ok) {
+            for (let i = 0; i < fetched.events.length; i++) iphone.push(fetched.events[i]);
+          }
+        }
+      } catch (e) {
+        // iPhone 侧不可用只影响覆盖度，继续用华为侧分析
+      }
+
+      // 3b) 华为本机日程（需日历读权限）
+      this.analyzeStatus = '③ 正在读取华为日历…';
+      try {
+        const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const granted: boolean = await CalendarSyncService.shared.ensurePermission(ctx);
+        if (granted) {
+          const local = await this.localSync.readEventsInWindow(ctx, win[2], win[3]);
+          for (let i = 0; i < local.length; i++) huawei.push(local[i]);
+        }
+      } catch (e) {
+        // 华为侧读取失败不影响 iPhone 侧分析
+      }
+
+      if (iphone.length === 0 && huawei.length === 0) {
+        this.analyzeStatus = '✗ 两端都没读到日程；请确认 iPhone IP 可达、且华为日历权限已授予';
+        return;
+      }
+
+      // 4) 交给模型分析空闲时段
+      this.analyzeStatus = '④ 正在分析空闲时段…';
+      const analyzed: FreeTimeResult = await this.analyzer.analyze(
+        question, res.date, res.dateRaw, res.topic, iphone, huawei);
+      if (!analyzed.ok) {
+        this.analyzeStatus = '✗ ' + analyzed.message;
+        return;
+      }
+      this.analyzeResult = analyzed;
+      this.analyzeStatus = '✓ 已分析 ' + res.date + ' 的空闲时间';
+    } finally {
+      this.analyzeBusy = false;
+    }
+  }
+
+  /** 目标日窗口：[fromISO, toISO, fromMs, toMs]。 */
+  private dayWindow(date: string): [string, string, number, number] {
+    const from = new Date(date + 'T00:00:00');
+    const to = new Date(date + 'T23:59:59');
+    return [toISOStringLocal(from), toISOStringLocal(to), from.getTime(), to.getTime()];
   }
 
   private refresh(): void {
@@ -569,6 +670,167 @@ struct SchedulePage {
       .onClick(() => {
         this.selectTarget(index);
       })
+  }
+
+  /** 一段空闲时段的展示条。 */
+  @Builder
+  freeSlotRow(slot: FreeSlot) {
+    Row({ space: 10 }) {
+      Column() {
+        Text('●')
+          .fontSize(9)
+          .fontColor(FEATURE_GREEN)
+      }
+      .width(10)
+      Column({ space: 2 }) {
+        Text(slot.start + ' — ' + slot.end)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(FEATURE_INK)
+        if (slot.note.length > 0) {
+          Text(slot.note)
+            .fontSize(11)
+            .fontColor(FEATURE_SECONDARY)
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      Text((slot.minutes >= 60 ? (slot.minutes / 60).toFixed(1) + ' 小时' : slot.minutes + ' 分钟'))
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(FEATURE_GREEN)
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+    .backgroundColor('#F0FBF4')
+    .borderRadius(12)
+    .border({ width: 1, color: '#D9F2E3' })
+  }
+
+  /** 底部白色按钮 + 分析结果卡片。 */
+  @Builder
+  buildFreeTimeCard() {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Text('◷')
+          .fontSize(18)
+          .fontColor(FEATURE_BLUE)
+        Text('看看我什么时候有空')
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(FEATURE_INK)
+          .layoutWeight(1)
+      }
+      .width('100%')
+
+      Text('把 iPhone 和华为两端的日程合在一起，告诉你在 09:00–21:00 之间有哪些空档。')
+        .fontSize(11.5)
+        .fontColor(FEATURE_SECONDARY)
+        .lineHeight(17)
+        .width('100%')
+
+      TextInput({
+        placeholder: '例如：看看我明天什么时间段有时间',
+        text: $$this.analyzeQuestion
+      })
+        .width('100%')
+        .height(46)
+        .fontSize(13)
+        .backgroundColor('#EEF3F8')
+        .borderRadius(12)
+        .padding({ left: 12, right: 12 })
+
+      // 白色主按钮
+      Button() {
+        Row({ space: 8 }) {
+          Text('✨').fontSize(16)
+          Text(this.analyzeBusy ? '正在分析…' : '看看我什么时候有空')
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#1F3A5F')
+        }
+        .justifyContent(FlexAlign.Center)
+      }
+      .width('100%')
+      .height(48)
+      .backgroundColor(Color.White)
+      .borderRadius(24)
+      .border({ width: 1.5, color: FEATURE_BLUE })
+      .shadow({ radius: 10, color: '#1A3A6F22', offsetY: 3 })
+      .enabled(!this.analyzeBusy)
+      .onClick(() => { this.onAnalyzeFreeTime(); })
+
+      if (this.analyzeStatus.length > 0) {
+        Text(this.analyzeStatus)
+          .fontSize(12)
+          .fontColor(this.analyzeStatus.startsWith('✗') ? FEATURE_RED : FEATURE_SECONDARY)
+          .lineHeight(18)
+          .width('100%')
+      }
+
+      if (this.analyzeResult !== null) {
+        this.buildFreeTimeResult(this.analyzeResult as FreeTimeResult)
+      }
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(FEATURE_CARD)
+    .borderRadius(16)
+    .border({ width: 1, color: FEATURE_LINE })
+  }
+
+  /** 分析结果：日期 + 摘要 + 空闲时段列表 + 数据来源。 */
+  @Builder
+  buildFreeTimeResult(result: FreeTimeResult) {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Text(result.date + (result.dateRaw.length > 0 ? '（' + result.dateRaw + '）' : ''))
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Color.White)
+        Text('共 ' + result.busyCount + ' 项日程')
+          .fontSize(11)
+          .fontColor('#DCEBFF')
+      }
+      .width('100%')
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .backgroundColor(FEATURE_BLUE)
+      .borderRadius(12)
+
+      if (result.summary.length > 0) {
+        Text(result.summary)
+          .fontSize(13)
+          .fontColor(FEATURE_INK)
+          .lineHeight(19)
+          .width('100%')
+      }
+
+      if (result.slots.length > 0) {
+        Text('空闲时段（09:00–21:00）')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(FEATURE_SECONDARY)
+          .width('100%')
+        ForEach(result.slots, (slot: FreeSlot, idx: number) => {
+          this.freeSlotRow(slot)
+        }, (slot: FreeSlot, idx: number) => idx + '_' + slot.start)
+      } else {
+        Text('这一天 09:00–21:00 已排满，没有空档。')
+          .fontSize(13)
+          .fontColor(FEATURE_SECONDARY)
+          .width('100%')
+      }
+
+      Text('数据来源：iPhone ' + result.iphoneCount + ' 条 · 华为 ' + result.huaweiCount + ' 条')
+        .fontSize(10.5)
+        .fontColor(FEATURE_SECONDARY)
+        .width('100%')
+    }
+    .width('100%')
+    .padding(12)
+    .backgroundColor('#F7FAFD')
+    .borderRadius(12)
+    .border({ width: 1, color: FEATURE_LINE })
   }
 
   build() {
@@ -1075,6 +1337,9 @@ struct SchedulePage {
               .backgroundColor(FEATURE_CARD)
               .borderRadius(12)
           }
+
+          // —— 空闲时间分析（白色按钮）——
+          this.buildFreeTimeCard()
         }
         .width('100%')
         .padding({ left: 20, right: 20, bottom: 28 })
