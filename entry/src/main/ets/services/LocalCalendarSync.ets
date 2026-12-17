@@ -68,6 +68,17 @@ export class LocalCalendarSync {
           all = false;
         }
       }
+      // 尽力申请“读取全部日历”受限权限（能读到 WeLink 等其它 App 创建的日程）。
+      // 该权限需签名 profile 带 ACL；申请失败不影响上面的基础读写权限。
+      try {
+        const wholePerms: Permissions[] = ['ohos.permission.READ_WHOLE_CALENDAR'];
+        const wholeRes = await atManager.requestPermissionsFromUser(context, wholePerms);
+        const wholeOk: boolean = wholeRes.authResults.length > 0 &&
+          wholeRes.authResults[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+        hilog.info(DOMAIN, TAG, 'read whole calendar permission: %{public}s', wholeOk ? 'granted' : 'denied');
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'read whole calendar permission failed: %{public}s', this.errText(e));
+      }
       return all;
     } catch (e) {
       return false;
@@ -415,7 +426,14 @@ export class LocalCalendarSync {
         return out;
       }
     }
+    hilog.info(DOMAIN, TAG, 'read: got %{public}d calendar books', books.length);
     for (let b = 0; b < books.length; b++) {
+      let bookName = '';
+      try {
+        bookName = books[b].getAccount().name;
+      } catch (e) {
+        bookName = 'book' + b;
+      }
       let events: calendarManager.Event[] = [];
       // 优先按时间范围查询：重复日程（如周期性 WeLink 会议）会在窗口内展开成实例，
       // 全量 getEvents() 往往只返回重复规则的首次事件，导致今天的会议被漏掉。
@@ -434,6 +452,8 @@ export class LocalCalendarSync {
           continue;
         }
       }
+      hilog.info(DOMAIN, TAG, 'read book[%{public}d] %{public}s: %{public}d events',
+        b, bookName, events.length);
       for (let i = 0; i < events.length; i++) {
         const e = events[i];
         const start = e.startTime;
