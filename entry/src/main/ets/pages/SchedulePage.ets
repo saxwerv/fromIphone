@@ -247,14 +247,36 @@ struct SchedulePage {
         // iPhone 侧不可用只影响覆盖度，继续用华为侧分析
       }
 
-      // 3b) 华为本机日程（需日历读权限）
+      // 3b) 华为本机日程（需日历读权限）——按来源分流：
+      // 之前从 iPhone 同步进来的日程，description 带 [xhbid:] 标记，
+      // readEventsInWindow 会把它的 uid 还原成苹果原始 uid；本机自建的 uid 以 'local-' 开头。
+      // 因此：苹果 uid → 计入 iPhone（按 uid 去重，避免与 18084 实时拉取重复）；
+      //       local- uid → 才是真正的华为本机自建日程。
       this.analyzeStatus = '③ 正在读取华为日历…';
       try {
         const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
         const granted: boolean = await CalendarSyncService.shared.ensurePermission(ctx);
         if (granted) {
           const local = await this.localSync.readEventsInWindow(ctx, win[2], win[3]);
-          for (let i = 0; i < local.length; i++) huawei.push(local[i]);
+          const iphoneUids = new Set<string>();
+          for (let i = 0; i < iphone.length; i++) {
+            if (iphone[i].uid.length > 0) {
+              iphoneUids.add(iphone[i].uid);
+            }
+          }
+          for (let i = 0; i < local.length; i++) {
+            const item = local[i];
+            const fromIphone: boolean = item.uid.length > 0 && !item.uid.startsWith('local-');
+            if (fromIphone) {
+              if (iphoneUids.has(item.uid)) {
+                continue; // 18084 已拉到同一条，去重避免重复计数
+              }
+              iphone.push(item);
+              iphoneUids.add(item.uid);
+            } else {
+              huawei.push(item);
+            }
+          }
         }
       } catch (e) {
         // 华为侧读取失败不影响 iPhone 侧分析
@@ -821,9 +843,10 @@ struct SchedulePage {
           .width('100%')
       }
 
-      Text('数据来源：iPhone ' + result.iphoneCount + ' 条 · 华为 ' + result.huaweiCount + ' 条')
+      Text('日程来源：iPhone ' + result.iphoneCount + ' 条（含已同步到本机的）· 华为本机 ' + result.huaweiCount + ' 条')
         .fontSize(10.5)
         .fontColor(FEATURE_SECONDARY)
+        .lineHeight(15)
         .width('100%')
     }
     .width('100%')
