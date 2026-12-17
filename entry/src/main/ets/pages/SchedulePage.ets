@@ -715,7 +715,7 @@ struct SchedulePage {
         Text('◷')
           .fontSize(18)
           .fontColor(FEATURE_BLUE)
-        Text('看看我什么时候有空')
+        Text('问一句，查日程空闲')
           .fontSize(16)
           .fontWeight(FontWeight.Medium)
           .fontColor(FEATURE_INK)
@@ -723,14 +723,14 @@ struct SchedulePage {
       }
       .width('100%')
 
-      Text('把 iPhone 和华为两端的日程合在一起，告诉你在 09:00–21:00 之间有哪些空档。')
+      Text('输入你想问的话，点下面的「发送」按钮查询。比如「今天有哪些日程」「我明天什么时候有空」，会把 iPhone 和华为两端日程合在一起，告诉你 09:00–21:00 的空档。')
         .fontSize(11.5)
         .fontColor(FEATURE_SECONDARY)
         .lineHeight(17)
         .width('100%')
 
       TextInput({
-        placeholder: '例如：看看我明天什么时间段有时间',
+        placeholder: '例如：看看我今天的日程 / 我明天什么时候有空',
         text: $$this.analyzeQuestion
       })
         .width('100%')
@@ -743,8 +743,8 @@ struct SchedulePage {
       // 白色主按钮
       Button() {
         Row({ space: 8 }) {
-          Text('✨').fontSize(16)
-          Text(this.analyzeBusy ? '正在分析…' : '看看我什么时候有空')
+          Text('➤').fontSize(16)
+          Text(this.analyzeBusy ? '发送中…' : '发送')
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor('#1F3A5F')
