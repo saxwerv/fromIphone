@@ -435,15 +435,24 @@ export class LocalCalendarSync {
         bookName = 'book' + b;
       }
       let events: calendarManager.Event[] = [];
-      // 优先按时间范围查询：重复日程（如周期性 WeLink 会议）会在窗口内展开成实例，
-      // 全量 getEvents() 往往只返回重复规则的首次事件，导致今天的会议被漏掉。
+      // 关键：周期性日程（如每天/每周的 WeLink 会议）只有一条原始规则记录，
+      // 必须用 queryEventInstances 在窗口内展开成具体实例，否则只有"首次那天"能查到，
+      // 表现为"今天能拉到、明天/后天拉不到"。getEvents(filterByTime) 不展开重复实例。
       let rangedOk = false;
       try {
-        const filter = calendarManager.EventFilter.filterByTime(fromMs, toMs);
-        events = await books[b].getEvents(filter);
+        events = await books[b].queryEventInstances(fromMs, toMs);
         rangedOk = true;
       } catch (e) {
-        hilog.warn(DOMAIN, TAG, 'read: ranged getEvents failed, fallback all: %{public}s', this.errText(e));
+        hilog.warn(DOMAIN, TAG, 'read: queryEventInstances failed, fallback filterByTime: %{public}s', this.errText(e));
+      }
+      if (!rangedOk) {
+        try {
+          const filter = calendarManager.EventFilter.filterByTime(fromMs, toMs);
+          events = await books[b].getEvents(filter);
+          rangedOk = true;
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, 'read: ranged getEvents failed, fallback all: %{public}s', this.errText(e));
+        }
       }
       if (!rangedOk) {
         try {
