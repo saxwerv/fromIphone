@@ -32,6 +32,7 @@ import {
 } from '../services/FreeTimeAnalyzer';
 import {
   FEATURE_AMBER,
+  FEATURE_AMBER_SOFT,
   FEATURE_BG,
   FEATURE_BLUE,
   FEATURE_BLUE_SOFT,
@@ -47,6 +48,14 @@ import {
   PageHeader,
   StatusChip
 } from '../components/FeatureChrome';
+
+/** 忙闲时间轴上的一段：占用（标来源）或空闲。 */
+interface TimelineSeg {
+  startMin: number;
+  endMin: number;
+  busy: boolean;
+  source: string;
+}
 
 @Entry
 @Component
@@ -249,14 +258,22 @@ struct SchedulePage {
       const iphone: NearFieldEvent[] = [];
       const huawei: NearFieldEvent[] = [];
 
-      // 3a) iPhone 日程：走现有 18084 拉取（拿不到 IP 就跳过，不阻断）
-      this.analyzeStatus = '② 正在拉取 iPhone 日程…';
+      // 3a) iPhone 日程：走 18084 拉取，并在拉取的同时直接同步写入华为日历。
+      //     syncToLocal = 拉取 + 写回；写回按苹果 uid 幂等（description 埋 [xhbid:] 标记），
+      //     重复同步不会产生重复日程，也不会删除用户本机自建日程。
+      //     同步失败不阻断分析，仍用拉取到的事件继续。
+      this.analyzeStatus = '② 正在拉取 iPhone 日程并同步到华为日历…';
+      let syncNote: string = '';
       try {
         const ip = await this.resolveIp();
         if (ip.length > 0) {
-          const fetched = await CalendarSyncService.shared.fetch(ip, win[0], win[1]);
-          if (fetched.ok) {
-            for (let i = 0; i < fetched.events.length; i++) iphone.push(fetched.events[i]);
+          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+          const synced = await CalendarSyncService.shared.syncToLocal(ctx, ip, win[0], win[1]);
+          if (synced.read.ok) {
+            for (let i = 0; i < synced.read.events.length; i++) iphone.push(synced.read.events[i]);
+          }
+          if (synced.sync !== null) {
+            syncNote = '（同步华为日历：' + synced.sync.message + '）';
           }
         }
       } catch (e) {
@@ -312,7 +329,7 @@ struct SchedulePage {
         return;
       }
       this.analyzeResult = analyzed;
-      this.analyzeStatus = '✓ 已分析 ' + res.date + ' 的空闲时间';
+      this.analyzeStatus = '✓ 已分析 ' + res.date + ' 的空闲时间' + syncNote;
     } finally {
       this.analyzeBusy = false;
     }
@@ -710,7 +727,126 @@ struct SchedulePage {
       })
   }
 
-  /** 一段空闲时段的展示条。 */
+  /** HH:mm → 当天分钟数；解析失败返回 -1。 */
+  private toMinutes(hhmm: string): number {
+    const parts: string[] = hhmm.split(':');
+    if (parts.length < 2) return -1;
+    const h: number = Number.parseInt(parts[0], 10);
+    const m: number = Number.parseInt(parts[1], 10);
+    if (isNaN(h) || isNaN(m)) return -1;
+    return h * 60 + m;
+  }
+
+  /**
+   * 把当天日程切成 09:00–21:00 的忙闲段（时间轴用）。
+   * 跨天/全天日程被裁剪到窗口内；重叠的占用段合并；段与段之间补空闲段。
+   * 这里只做可视化，不改变分析结果本身。
+   */
+  private buildTimeline(result: FreeTimeResult): TimelineSeg[] {
+    const DAY_START: number = 9 * 60;   // 09:00
+    const DAY_END: number = 21 * 60;    // 21:00
+    const segs: TimelineSeg[] = [];
+    for (let i = 0; i < result.agenda.length; i++) {
+      const item: AgendaItem = result.agenda[i];
+      let s: number = this.toMinutes(item.start);
+      let e: number = this.toMinutes(item.end);
+      if (s < 0 || e < 0) continue;
+      // 结束早于开始：视为跨天日程，落到窗口终点
+      if (e < s) e = DAY_END;
+      s = Math.max(s, DAY_START);
+      e = Math.min(e, DAY_END);
+      if (e <= s) continue;
+      segs.push({ startMin: s, endMin: e, busy: true, source: item.source });
+    }
+    if (segs.length === 0) {
+      segs.push({ startMin: DAY_START, endMin: DAY_END, busy: false, source: '' });
+      return segs;
+    }
+    // 按开始时间排序后合并重叠占用段
+    segs.sort((a: TimelineSeg, b: TimelineSeg): number => a.startMin - b.startMin);
+    const merged: TimelineSeg[] = [];
+    for (let i = 0; i < segs.length; i++) {
+      const cur: TimelineSeg = segs[i];
+      const last: TimelineSeg = merged[merged.length - 1];
+      if (merged.length > 0 && cur.startMin <= last.endMin) {
+        if (cur.endMin > last.endMin) last.endMin = cur.endMin;
+      } else {
+        merged.push({ startMin: cur.startMin, endMin: cur.endMin, busy: true, source: cur.source });
+      }
+    }
+    // 补段与段之间的空闲，并补齐首尾
+    const out: TimelineSeg[] = [];
+    let cursor: number = DAY_START;
+    for (let i = 0; i < merged.length; i++) {
+      const seg: TimelineSeg = merged[i];
+      if (seg.startMin > cursor) {
+        out.push({ startMin: cursor, endMin: seg.startMin, busy: false, source: '' });
+      }
+      out.push(seg);
+      cursor = seg.endMin;
+    }
+    if (cursor < DAY_END) {
+      out.push({ startMin: cursor, endMin: DAY_END, busy: false, source: '' });
+    }
+    return out;
+  }
+
+  private segColor(seg: TimelineSeg): string {
+    if (!seg.busy) return '#BFE6CC';
+    return seg.source === 'iPhone' ? FEATURE_BLUE : FEATURE_AMBER;
+  }
+
+  /** 忙闲时间轴：09:00–21:00 一条色带 + 图例。 */
+  @Builder
+  timelineBar(result: FreeTimeResult) {
+    Column({ space: 8 }) {
+      Row({ space: 6 }) {
+        Text('当日忙闲时间轴')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(FEATURE_SECONDARY)
+        Text('09:00–21:00')
+          .fontSize(10)
+          .fontColor(FEATURE_SECONDARY)
+      }
+      .width('100%')
+
+      Row() {
+        ForEach(this.buildTimeline(result), (seg: TimelineSeg, idx: number) => {
+          Row()
+            .layoutWeight(Math.max(seg.endMin - seg.startMin, 1))
+            .height(20)
+            .backgroundColor(this.segColor(seg))
+        }, (seg: TimelineSeg, idx: number) => idx + '_' + seg.startMin + '_' + seg.endMin)
+      }
+      .width('100%')
+      .height(20)
+      .borderRadius(6)
+      .clip(true)
+
+      Row({ space: 14 }) {
+        Row({ space: 5 }) {
+          Row().width(10).height(10).borderRadius(2).backgroundColor(FEATURE_BLUE)
+          Text('iPhone').fontSize(10).fontColor(FEATURE_SECONDARY)
+        }
+        Row({ space: 5 }) {
+          Row().width(10).height(10).borderRadius(2).backgroundColor(FEATURE_AMBER)
+          Text('华为').fontSize(10).fontColor(FEATURE_SECONDARY)
+        }
+        Row({ space: 5 }) {
+          Row().width(10).height(10).borderRadius(2).backgroundColor('#BFE6CC')
+          Text('空闲').fontSize(10).fontColor(FEATURE_SECONDARY)
+        }
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 12, bottom: 12 })
+    .backgroundColor('#FFFFFF')
+    .borderRadius(12)
+    .border({ width: 1, color: FEATURE_LINE })
+  }
+
   /** 当日日程清单中的一行：时间 + 标题 + 来源标签。 */
   @Builder
   agendaRow(item: AgendaItem) {
@@ -730,7 +866,10 @@ struct SchedulePage {
           .width('100%')
         Text(item.source === 'iPhone' ? '来自 iPhone' : '华为本机')
           .fontSize(10)
-          .fontColor(item.source === 'iPhone' ? FEATURE_BLUE : FEATURE_GREEN)
+          .fontColor(item.source === 'iPhone' ? FEATURE_BLUE : FEATURE_AMBER)
+          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+          .borderRadius(6)
+          .backgroundColor(item.source === 'iPhone' ? FEATURE_BLUE_SOFT : FEATURE_AMBER_SOFT)
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
@@ -775,6 +914,26 @@ struct SchedulePage {
     .border({ width: 1, color: '#D9F2E3' })
   }
 
+  /** 点快捷提问：填入问题并立即发起分析。 */
+  private quickAsk(question: string): void {
+    if (this.analyzeBusy) return;
+    this.analyzeQuestion = question;
+    this.onAnalyzeFreeTime();
+  }
+
+  @Builder
+  quickAskChip(label: string, question: string) {
+    Button(label)
+      .layoutWeight(1)
+      .height(32)
+      .fontSize(10.5)
+      .fontColor(FEATURE_BLUE)
+      .backgroundColor(FEATURE_BLUE_SOFT)
+      .borderRadius(16)
+      .enabled(!this.analyzeBusy)
+      .onClick(() => { this.quickAsk(question); })
+  }
+
   /** 底部白色按钮 + 分析结果卡片。 */
   @Builder
   buildFreeTimeCard() {
@@ -797,6 +956,14 @@ struct SchedulePage {
         .lineHeight(17)
         .width('100%')
 
+      // 快捷提问：点一下直接填入并查询
+      Row({ space: 8 }) {
+        this.quickAskChip('今天的日程', '看看我今天的日程')
+        this.quickAskChip('明天何时有空', '我明天什么时候有空')
+        this.quickAskChip('明天的安排', '看看我明天的安排')
+      }
+      .width('100%')
+
       // 输入栏 + 右侧白色透明发送按钮（同一行）
       Row({ space: 8 }) {
         TextInput({
@@ -811,13 +978,20 @@ struct SchedulePage {
           .padding({ left: 12, right: 12 })
 
         Button() {
-          Text(this.analyzeBusy ? '···' : '➤ 发送')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(FEATURE_BLUE)
+          if (this.analyzeBusy) {
+            LoadingProgress()
+              .width(18)
+              .height(18)
+              .color(FEATURE_BLUE)
+          } else {
+            Text('➤')
+              .fontSize(19)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(FEATURE_BLUE)
+          }
         }
+          .width(46)
           .height(46)
-          .padding({ left: 16, right: 16 })
           .backgroundColor(Color.White)
           .borderRadius(12)
           .border({ width: 1.5, color: FEATURE_BLUE })
@@ -870,6 +1044,9 @@ struct SchedulePage {
           .lineHeight(19)
           .width('100%')
       }
+
+      // 当日忙闲时间轴（可视化）
+      this.timelineBar(result)
 
       // 当日日程清单（两端合并，逐条标来源）
       Text('当天日程（' + result.agenda.length + ' 项）')
@@ -1425,38 +1602,30 @@ struct SchedulePage {
           // —— 空闲时间分析（白色按钮）——
           this.buildFreeTimeCard()
 
-          // —— 页面最下方的语音输入入口（居中白色按钮，服务空闲分析问题）——
-          Row() {
-            Button() {
-              Row({ space: 8 }) {
-                Text(this.listening && this.voiceTarget === 'free' ? '■' : '🎤')
-                  .fontSize(17)
-                Text(this.listening && this.voiceTarget === 'free'
-                  ? '正在聆听，点此结束'
-                  : '语音输入问题')
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#1F3A5F')
-              }
-              .justifyContent(FlexAlign.Center)
-            }
-            .height(46)
-            .padding({ left: 22, right: 22 })
-            .backgroundColor(Color.White)
-            .borderRadius(23)
-            .border({ width: 1.5, color: this.listening && this.voiceTarget === 'free' ? FEATURE_RED : FEATURE_BLUE })
-            .shadow({ radius: 10, color: '#1A3A6F22', offsetY: 3 })
-            .onClick(() => { this.onToggleListen('free'); })
-          }
-          .width('100%')
-          .justifyContent(FlexAlign.Center)
-          .margin({ top: 16, bottom: 8 })
         }
         .width('100%')
-        .padding({ left: 20, right: 20, bottom: 28 })
+        .padding({ left: 20, right: 20, bottom: 24 })
       }
       .layoutWeight(1)
       .scrollBar(BarState.Off)
+
+      // —— 固定在页面底部的白色圆形语音按钮（无文字无图标，点击开始语音输入问题）——
+      Row() {
+        Button('')
+          .width(56)
+          .height(56)
+          .backgroundColor(Color.White)
+          .borderRadius(28)
+          .border({
+            width: 2,
+            color: this.listening && this.voiceTarget === 'free' ? FEATURE_RED : '#CFDCEC'
+          })
+          .shadow({ radius: 16, color: '#1A3A6F33', offsetY: 4 })
+          .onClick(() => { this.onToggleListen('free'); })
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .padding({ top: 10, bottom: 14 })
     }
     .width('100%')
     .height('100%')
